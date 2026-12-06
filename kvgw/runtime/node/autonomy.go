@@ -2,12 +2,15 @@ package node
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +33,8 @@ import (
 //	            circuit breaker (opt-in); fabric verbs served in the packet path
 //	time        PTP-style discipline of the node clock to an elected grandmaster; the HLC
 //	            reads the disciplined clock
-//	state       CRDT store replicated by causal broadcast over raw datagrams
+//	state       CRDT store replicated by causal broadcast over raw datagrams, under a
+//	            replica id that is new for every process (see newReplicaID)
 //	health      foresight: heartbeat probes + transport telemetry -> failure forecasts, which
 //	            steer actor placement and make a leader hand over before it is cut off
 //	latency     speculative execution with gossiped load digests (/spec/kv)
@@ -52,9 +56,14 @@ type autonomy struct {
 	follower *vtime.Follower
 
 	cmu          sync.Mutex
+	replica      string // this process's replica id
 	causal       *causal.Node
 	store        *crdt.Store
+	routes       map[string]string // replica id -> mesh address, from membership
+	synced       map[string]bool   // live replicas whose snapshot has been merged
 	bootstrapped bool
+	unrouted     uint64 // datagrams for replicas not (yet) in membership
+	rejected     uint64 // snapshot objects that failed validation
 
 	fmu          sync.Mutex
 	detector     *foresight.Detector
@@ -132,8 +141,10 @@ func (n *Node) setupAutonomy() error {
 	}
 
 	// Replicated state.
-	a.causal = causal.New(causal.Config{Self: n.cfg.Advertise})
-	a.store = crdt.NewStore(n.cfg.Advertise, n.clock.Now)
+	a.replica = newReplicaID(n.cfg.Advertise)
+	a.causal = causal.New(causal.Config{Self: a.replica})
+	a.store = crdt.NewStore(a.replica, n.clock.Now)
+	a.synced = map[string]bool{}
 	ep.HandleRaw(tagCausal, a.handleCausal)
 	n.rpcSrv.Register("crdt.snapshot", a.handleSnapshot)
 
@@ -176,6 +187,29 @@ func (n *Node) setupAutonomy() error {
 		n.rpcSrv.SetLimits(rpc.Limits{MaxConcurrent: slots, MaxQueue: queue})
 	}
 	return nil
+}
+
+// newReplicaID names this process's replica: its address plus 48 random
+// bits. A replica's identity must never be reused once it has replicated
+// anything. A node that restarts under its old identity would number its
+// messages from 1 again, and peers would discard them as ones they already
+// have. Its counter contributions would restart from zero, absorbed by the
+// old maximum. And its new set elements would reuse event ids peers have
+// already seen removed. So every process is a new replica; what it knew
+// before comes back through peers' snapshots (and the data directory).
+func newReplicaID(advertise string) string {
+	var b [6]byte
+	rand.Read(b[:])
+	return advertise + "#" + hex.EncodeToString(b[:])
+}
+
+// replicaOf is a member's replica id (members that predate replica ids
+// replicate under their address).
+func replicaOf(m swim.Member) string {
+	if id := m.Meta["replica"]; id != "" {
+		return id
+	}
+	return m.Addr
 }
 
 func (a *autonomy) fabricMeta() string {
@@ -229,7 +263,7 @@ func (a *autonomy) loop() {
 			a.timeRound(peers)
 			a.healthRound(peers)
 			a.gossipRound(peers, load, uint64(adm.Queued))
-			a.bootstrapCRDT(peers)
+			a.syncReplicas(peers)
 			if a.limiter != nil {
 				// The budget is per source across the whole cluster; each
 				// node enforces its share, resized as membership changes.
@@ -454,7 +488,14 @@ func (n *Node) Foresight() []foresight.Assessment {
 
 func (a *autonomy) flushCausalLocked() {
 	for _, o := range a.causal.Outbox() {
-		a.n.ep.SendRaw(o.To, o.Payload)
+		// Datagrams go only to replicas membership vouches for; one not
+		// known yet is retried by anti-entropy once its metadata spreads.
+		addr, ok := a.routes[o.To]
+		if !ok {
+			a.unrouted++
+			continue
+		}
+		a.n.ep.SendRaw(addr, o.Payload)
 	}
 	for _, d := range a.causal.Deliveries() {
 		if delta, err := crdt.DecodeDelta(d.Payload); err == nil {
@@ -472,40 +513,102 @@ func (a *autonomy) handleCausal(from string, p []byte) {
 
 func (a *autonomy) causalTick() {
 	var peers []string
+	routes := map[string]string{}
 	for _, m := range a.alivePeers() {
-		peers = append(peers, m.Addr)
+		id := replicaOf(m)
+		peers = append(peers, id)
+		routes[id] = m.Addr
 	}
 	a.cmu.Lock()
 	defer a.cmu.Unlock()
+	a.routes = routes
 	a.causal.SetPeers(peers)
 	a.causal.Tick()
 	a.flushCausalLocked()
 }
 
+// snapshot is a replica's whole state: every object, the delivery vector
+// those objects reflect, and how far every member was known to have
+// delivered (so the installer's first messages stay small).
 type snapshot struct {
-	Deltas []crdt.Delta `json:"deltas"`
-	VC     causal.VC    `json:"vc"`
+	Replica string       `json:"replica,omitempty"`
+	Deltas  []crdt.Delta `json:"deltas"`
+	VC      causal.VC    `json:"vc"`
+	Stable  causal.VC    `json:"stable,omitempty"`
+}
+
+func (a *autonomy) snapshotLocked() snapshot {
+	return snapshot{Replica: a.replica, Deltas: a.store.Snapshot(), VC: a.causal.Delivered(), Stable: a.causal.Stable()}
 }
 
 func (a *autonomy) handleSnapshot(ctx context.Context, _ []byte) ([]byte, error) {
 	a.cmu.Lock()
 	defer a.cmu.Unlock()
-	return json.Marshal(snapshot{Deltas: a.store.Snapshot(), VC: a.causal.Delivered()})
+	return json.Marshal(a.snapshotLocked())
 }
 
-// bootstrapCRDT installs a peer's snapshot once, so a (re)joining node
-// starts from the cluster's state instead of waiting for history that may
-// already have been garbage collected.
-func (a *autonomy) bootstrapCRDT(peers []swim.Member) {
-	a.cmu.Lock()
-	done := a.bootstrapped
-	a.cmu.Unlock()
-	if done || len(peers) == 0 {
-		return
+// installLocked merges a snapshot (a peer's, or this node's own from disk).
+// Joins are idempotent, so installing state already held changes nothing.
+func (a *autonomy) installLocked(s snapshot, from string) {
+	bad := 0
+	var first error
+	for _, d := range s.Deltas {
+		if err := a.store.Merge(d); err != nil {
+			bad++
+			if first == nil {
+				first = fmt.Errorf("%s: %w", d.Name, err)
+			}
+		}
 	}
+	if bad > 0 {
+		// The delivery vector still advances: holding it back would stall
+		// every other object behind history that may be gone everywhere.
+		a.rejected += uint64(bad)
+		a.n.events.add("replica.rejected", fmt.Sprintf("snapshot from %s: %d object(s) rejected (%v)", from, bad, first))
+	}
+	a.causal.FastForward(s.VC)
+	a.causal.AssumeStable(s.Stable)
+	a.flushCausalLocked()
+}
+
+// syncReplicas merges the snapshot of every live replica this node has not
+// merged yet: when this node starts (it learns the cluster's state instead of
+// waiting for history that may already be garbage collected) and whenever a
+// member comes back as a new replica (whatever it restored from its data
+// directory reaches everyone -- after a full-cluster restart, each node's
+// disk contributes). A few per round, each bounded by the probe interval.
+func (a *autonomy) syncReplicas(peers []swim.Member) {
+	alive := map[string]bool{}
+	var todo []swim.Member
+	a.cmu.Lock()
+	for _, m := range peers {
+		id := replicaOf(m)
+		alive[id] = true
+		if !a.synced[id] && len(todo) < 3 {
+			todo = append(todo, m)
+		}
+	}
+	for id := range a.synced {
+		if !alive[id] {
+			delete(a.synced, id)
+		}
+	}
+	a.cmu.Unlock()
+	var wg sync.WaitGroup
+	for _, m := range todo {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.syncFrom(m)
+		}()
+	}
+	wg.Wait()
+}
+
+func (a *autonomy) syncFrom(m swim.Member) {
 	ctx, cancel := context.WithTimeout(a.n.ctx, a.n.cfg.ProbeInterval)
 	defer cancel()
-	b, err := a.n.rpcCli.Call(ctx, peers[0].Addr, "crdt.snapshot", nil, rpc.Idempotent())
+	b, err := a.n.rpcCli.Call(ctx, m.Addr, "crdt.snapshot", nil, rpc.Idempotent())
 	if err != nil {
 		return
 	}
@@ -515,22 +618,22 @@ func (a *autonomy) bootstrapCRDT(peers []swim.Member) {
 	}
 	a.cmu.Lock()
 	defer a.cmu.Unlock()
-	for _, d := range s.Deltas {
-		if d.Obj != nil {
-			a.store.Merge(d)
-		}
+	a.installLocked(s, m.Name)
+	a.synced[replicaOf(m)] = true
+	if s.Replica != "" {
+		a.synced[s.Replica] = true
 	}
-	a.causal.FastForward(s.VC)
 	a.bootstrapped = true
-	a.flushCausalLocked()
 }
 
-// CRDTApply performs a local update and replicates it.
+// CRDTApply performs a local update and replicates it. The update takes
+// effect here only once the delivery layer has accepted it: one it refuses
+// (too large for a datagram) must not live on this replica alone.
 func (n *Node) CRDTApply(op crdt.Op) (any, error) {
 	a := n.auto
 	a.cmu.Lock()
 	defer a.cmu.Unlock()
-	d, err := a.store.Apply(op)
+	d, err := a.store.Prepare(op)
 	if err != nil {
 		return nil, err
 	}
@@ -541,9 +644,32 @@ func (n *Node) CRDTApply(op crdt.Op) (any, error) {
 	if _, err := a.causal.Broadcast(b); err != nil {
 		return nil, err
 	}
+	if err := a.store.Merge(d); err != nil {
+		return nil, err
+	}
 	a.flushCausalLocked()
 	_, v, _ := a.store.Get(op.Name)
 	return v, nil
+}
+
+// ReplicaStatus describes this node's replica of the replicated objects.
+type ReplicaStatus struct {
+	Replica      string       `json:"replica"`
+	Bootstrapped bool         `json:"bootstrapped"`
+	Synced       []string     `json:"synced"`
+	Unrouted     uint64       `json:"unrouted"`
+	Rejected     uint64       `json:"rejected"`
+	Delivery     causal.Stats `json:"delivery"`
+}
+
+func (a *autonomy) replicaStatusLocked() ReplicaStatus {
+	st := ReplicaStatus{Replica: a.replica, Bootstrapped: a.bootstrapped, Synced: []string{},
+		Unrouted: a.unrouted, Rejected: a.rejected, Delivery: a.causal.Stats()}
+	for id := range a.synced {
+		st.Synced = append(st.Synced, id)
+	}
+	sort.Strings(st.Synced)
+	return st
 }
 
 // CRDTGet reads a replicated object.
@@ -684,9 +810,9 @@ func (n *Node) autonomyRoutes(mux *http.ServeMux) {
 			k, v, _ := a.store.Get(name)
 			objs[name] = map[string]any{"kind": k, "value": v}
 		}
-		st := a.causal.Stats()
+		st := a.replicaStatusLocked()
 		a.cmu.Unlock()
-		writeJSON(w, 200, map[string]any{"objects": objs, "delivery": st})
+		writeJSON(w, 200, map[string]any{"objects": objs, "delivery": st.Delivery, "replica": st})
 	})
 	mux.HandleFunc("GET /replica/{name}", func(w http.ResponseWriter, r *http.Request) {
 		k, v, ok := n.CRDTGet(r.PathValue("name"))
@@ -708,8 +834,10 @@ func (n *Node) autonomyRoutes(mux *http.ServeMux) {
 		op.Kind, op.Name = r.PathValue("kind"), r.PathValue("name")
 		v, err := n.CRDTApply(op)
 		switch {
-		case errors.Is(err, crdt.ErrKind), errors.Is(err, crdt.ErrAction):
+		case errors.Is(err, crdt.ErrKind), errors.Is(err, crdt.ErrAction), errors.Is(err, crdt.ErrOverflow):
 			errJSON(w, 409, err)
+		case errors.Is(err, causal.ErrTooLarge):
+			errJSON(w, 413, err)
 		case err != nil:
 			errJSON(w, 400, err)
 		default:

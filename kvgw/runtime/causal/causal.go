@@ -15,6 +15,13 @@
 // Retransmission buffers are bounded by causal stability, tracked with a
 // matrix clock (package vtime): once every member is known to have a
 // message, it is dropped from the log.
+//
+// Every datagram fits the transport's limit however many origins the
+// cluster has seen (a restarted member is a new origin -- see Config.Self):
+// a message names only the dependencies that changed since its origin's
+// previous message (or that some member may still lack), and a digest
+// carries as many origins as fit, rotating through the rest, with the ones
+// this node is waiting on first.
 package causal
 
 import (
@@ -36,6 +43,11 @@ const (
 
 // Config configures a Node.
 type Config struct {
+	// Self names this node's origin. It must never be reused once the node
+	// has broadcast anything: a member that loses its state and comes back
+	// under the same name would restart its sequence at 1, and every peer
+	// would discard its new messages as ones it already has. Drivers give
+	// each incarnation of a process its own name.
 	Self string
 	Rand *rand.Rand
 	// MaxBuffer bounds out-of-order messages held for missing predecessors
@@ -47,6 +59,9 @@ type Config struct {
 	// MaxPayload bounds a message's payload (default 1000 bytes: one
 	// datagram with room for the header).
 	MaxPayload int
+	// MaxDatagram bounds an encoded datagram, header and dependencies
+	// included (default 1200 bytes, under the transport's raw-payload limit).
+	MaxDatagram int
 }
 
 // VC is a vector clock: origin -> highest sequence.
@@ -54,9 +69,12 @@ type VC map[string]uint64
 
 // Delivery is one message handed to the application.
 type Delivery struct {
-	Origin  string
-	Seq     uint64
-	Deps    VC // what the origin had delivered when it sent this
+	Origin string
+	Seq    uint64
+	// Deps is what the origin had delivered when it sent this, less what
+	// its previous message already required (delivering Seq-1 first
+	// implies those) and less what every member was known to have.
+	Deps    VC
 	Payload []byte
 }
 
@@ -77,6 +95,7 @@ type Stats struct {
 	Logged     int    `json:"logged"`   // retained for repair now
 	Collected  uint64 `json:"collected"`
 	Malformed  uint64 `json:"malformed"`
+	Origins    int    `json:"origins"` // origins tracked now
 }
 
 type key struct {
@@ -88,6 +107,9 @@ type key struct {
 type Node struct {
 	cfg       Config
 	seq       uint64
+	sentDeps  VC     // delivered vector covered by this node's last message
+	floor     VC     // every member was known (to a snapshot's source) to have this
+	cursor    string // digest rotation: origins after this one come next
 	delivered VC
 	buffer    map[string]map[uint64]*Delivery
 	nbuf      int
@@ -117,7 +139,10 @@ func New(cfg Config) *Node {
 	if cfg.MaxPayload <= 0 {
 		cfg.MaxPayload = 1000
 	}
-	return &Node{cfg: cfg, delivered: VC{}, buffer: map[string]map[uint64]*Delivery{},
+	if cfg.MaxDatagram <= 0 {
+		cfg.MaxDatagram = 1200
+	}
+	return &Node{cfg: cfg, delivered: VC{}, floor: VC{}, buffer: map[string]map[uint64]*Delivery{},
 		log: map[string]map[uint64][]byte{}, matrix: vtime.NewMatrix(cfg.Self)}
 }
 
@@ -153,10 +178,16 @@ func (n *Node) Broadcast(payload []byte) (Delivery, error) {
 	if len(payload) > n.cfg.MaxPayload {
 		return Delivery{}, ErrTooLarge
 	}
-	n.seq++
-	d := Delivery{Origin: n.cfg.Self, Seq: n.seq, Deps: n.Delivered(), Payload: append([]byte(nil), payload...)}
-	delete(d.Deps, n.cfg.Self)
+	d := Delivery{Origin: n.cfg.Self, Seq: n.seq + 1, Deps: n.newDeps(), Payload: append([]byte(nil), payload...)}
 	enc := encodeData(d)
+	if len(enc) > n.cfg.MaxDatagram {
+		// Only a burst of concurrent writers across a large cluster names
+		// this many unstable dependencies; once digests spread, it shrinks.
+		return Delivery{}, ErrTooLarge
+	}
+	n.seq++
+	n.sentDeps = n.Delivered()
+	delete(n.sentDeps, n.cfg.Self)
 	n.retain(d.Origin, d.Seq, enc)
 	n.delivered[n.cfg.Self] = n.seq
 	n.matrix.Observe(n.cfg.Self, n.cfg.Self, n.seq)
@@ -165,6 +196,55 @@ func (n *Node) Broadcast(payload []byte) (Delivery, error) {
 	}
 	n.stats.Broadcast++
 	return d, nil
+}
+
+// newDeps is what a new message must name. A receiver delivers it only after
+// this node's previous message, and so after everything that one named;
+// what has not advanced since needs no mention. Nor does what every member
+// is known to have delivered already: a member that joins later installs a
+// snapshot that includes it.
+func (n *Node) newDeps() VC {
+	deps := VC{}
+	for o, s := range n.delivered {
+		if o == n.cfg.Self || s <= n.sentDeps[o] || s <= n.stable(o) {
+			continue
+		}
+		deps[o] = s
+	}
+	return deps
+}
+
+// stable is how far every member is known to have delivered origin's
+// messages: from the matrix clock, or from a snapshot source's view.
+func (n *Node) stable(origin string) uint64 {
+	return max(n.matrix.Stable(origin), n.floor[origin])
+}
+
+// Stable reports, per origin, how far every member is known to have
+// delivered -- for a snapshot, so that the replica installing it knows which
+// dependencies its own messages need not name.
+func (n *Node) Stable() VC {
+	out := VC{}
+	for o := range n.delivered {
+		if s := n.stable(o); s > 0 {
+			out[o] = s
+		}
+	}
+	return out
+}
+
+// AssumeStable records a snapshot source's Stable view. A replica that has
+// just installed a snapshot knows nothing yet of what its peers have
+// delivered; without this, its first message would name every dependency it
+// fast-forwarded past -- after enough member restarts, more than a datagram
+// holds. It affects only which dependencies messages name, never garbage
+// collection, and it is capped at what this node has delivered itself.
+func (n *Node) AssumeStable(vc VC) {
+	for o, s := range vc {
+		if d, ok := n.delivered[o]; ok && o != n.cfg.Self {
+			n.floor[o] = max(n.floor[o], min(s, d))
+		}
+	}
 }
 
 func (n *Node) retain(origin string, seq uint64, enc []byte) {
@@ -221,8 +301,9 @@ func (n *Node) Handle(from string, b []byte) error {
 // cluster-key holders, so these are defences against a misbehaving member,
 // sized far above any honest cluster.
 const (
-	maxOrigins = 4096 // distinct origins tracked
-	maxDeps    = 256  // dependencies named by one message
+	maxOrigins   = 1 << 16 // distinct origins tracked (one per member incarnation)
+	maxVCEntries = 4096    // origins named by one datagram
+	maxDeps      = 256     // dependencies named by one message
 )
 
 func (n *Node) receive(d Delivery, enc []byte) {
@@ -313,7 +394,7 @@ func (n *Node) drain() {
 	}
 }
 
-// Tick runs anti-entropy (send our digest to one random peer) and garbage
+// Tick runs anti-entropy (send a digest to one random peer) and garbage
 // collects stable messages. Call it periodically.
 func (n *Node) Tick() {
 	n.collect()
@@ -321,18 +402,66 @@ func (n *Node) Tick() {
 		return
 	}
 	p := n.peers[n.cfg.Rand.IntN(len(n.peers))]
-	n.out = append(n.out, Outgoing{To: p, Payload: encodeDigest(n.cfg.Self, n.delivered)})
+	n.out = append(n.out, Outgoing{To: p, Payload: encodeDigest(n.cfg.Self, n.digest())})
+}
+
+// digest picks the origins for one digest datagram: those this node is
+// waiting on (it holds later messages from them), then the next ones in
+// rotation, as many as fit. A digest speaks only for the origins it names,
+// so splitting the vector clock across datagrams loses nothing.
+func (n *Node) digest() VC {
+	vc := VC{}
+	size := 2 + 10 + len(n.cfg.Self) + 3 // tag, type, sender, entry count
+	add := func(o string) bool {
+		if _, dup := vc[o]; dup {
+			return true
+		}
+		sz := 10 + len(o) + 10
+		if size+sz > n.cfg.MaxDatagram || len(vc) >= maxVCEntries {
+			return false
+		}
+		size += sz
+		vc[o] = n.delivered[o]
+		return true
+	}
+	waiting := make([]string, 0, len(n.buffer))
+	for o := range n.buffer {
+		waiting = append(waiting, o)
+	}
+	sort.Strings(waiting)
+	for _, o := range waiting {
+		if !add(o) {
+			return vc
+		}
+	}
+	all := make([]string, 0, len(n.delivered))
+	for o := range n.delivered {
+		all = append(all, o)
+	}
+	sort.Strings(all)
+	start := sort.SearchStrings(all, n.cursor)
+	if start < len(all) && all[start] == n.cursor {
+		start++
+	}
+	for i := 0; i < len(all); i++ {
+		o := all[(start+i)%len(all)]
+		if !add(o) {
+			break
+		}
+		n.cursor = o
+	}
+	return vc
 }
 
 func (n *Node) handleDigest(sender string, vc VC) {
 	n.matrix.MergeRow(sender, vc)
-	// Push what the sender is missing, oldest first per origin.
-	sent := 0
-	origins := make([]string, 0, len(n.log))
-	for o := range n.log {
+	origins := make([]string, 0, len(vc))
+	for o := range vc {
 		origins = append(origins, o)
 	}
 	sort.Strings(origins)
+	// Push what the sender is missing of the origins it named, oldest first.
+	sent := 0
 	for _, o := range origins {
 		for s := vc[o] + 1; s <= n.delivered[o] && sent < n.cfg.RepairBatch; s++ {
 			if enc, ok := n.log[o][s]; ok {
@@ -342,13 +471,21 @@ func (n *Node) handleDigest(sender string, vc VC) {
 		}
 	}
 	n.stats.Repaired += uint64(sent)
-	// If the sender knows more than we do, show it our digest so it pushes
-	// to us in turn.
-	for o, s := range vc {
-		if s > n.delivered[o] {
-			n.out = append(n.out, Outgoing{To: sender, Payload: encodeDigest(n.cfg.Self, n.delivered)})
+	// Where the sender knows more than we do, tell it what we have so it
+	// pushes to us in turn (an origin we have never heard of included).
+	behind := VC{}
+	size := 2 + 10 + len(n.cfg.Self) + 3
+	for _, o := range origins {
+		if o == n.cfg.Self || vc[o] <= n.delivered[o] {
+			continue
+		}
+		if size += 20 + len(o); size > n.cfg.MaxDatagram || len(behind) >= maxVCEntries {
 			break
 		}
+		behind[o] = n.delivered[o]
+	}
+	if len(behind) > 0 {
+		n.out = append(n.out, Outgoing{To: sender, Payload: encodeDigest(n.cfg.Self, behind)})
 	}
 }
 
@@ -385,7 +522,7 @@ func (n *Node) Deliveries() []Delivery {
 // Stats snapshots the counters.
 func (n *Node) Stats() Stats {
 	s := n.stats
-	s.Buffered, s.Logged = n.nbuf, n.nlog
+	s.Buffered, s.Logged, s.Origins = n.nbuf, n.nlog, len(n.delivered)
 	return s
 }
 
@@ -459,7 +596,7 @@ func (r *reader) str() string { return string(r.bytes(r.varint())) }
 
 func (r *reader) vc() VC {
 	n := r.varint()
-	if n > maxOrigins {
+	if n > maxVCEntries {
 		r.err = true
 		return nil
 	}

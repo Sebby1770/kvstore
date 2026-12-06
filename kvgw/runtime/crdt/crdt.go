@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,8 +45,9 @@ const (
 
 // Errors.
 var (
-	ErrKind   = errors.New("crdt: object exists with a different kind")
-	ErrAction = errors.New("crdt: unknown action for this kind")
+	ErrKind     = errors.New("crdt: object exists with a different kind")
+	ErrAction   = errors.New("crdt: unknown action for this kind")
+	ErrOverflow = errors.New("crdt: counter total would overflow")
 )
 
 // Dot is one event of one replica.
@@ -186,15 +188,32 @@ func (c *Counter) init() {
 // Add applies a signed amount as replica self and returns the delta.
 func (c *Counter) Add(self string, amount int64) *Counter {
 	c.init()
-	d := &Counter{P: map[string]int64{}, N: map[string]int64{}}
-	if amount >= 0 {
-		c.P[self] += amount
-		d.P[self] = c.P[self]
-	} else {
-		c.N[self] -= amount
-		d.N[self] = c.N[self]
+	d, err := c.addDelta(self, amount)
+	if err != nil {
+		return &Counter{}
 	}
+	c.Join(d)
 	return d
+}
+
+// addDelta is the delta of adding amount as replica self, without applying
+// it. A replica's totals only grow (the join keeps maxima), so one that
+// would wrap around is refused.
+func (c *Counter) addDelta(self string, amount int64) (*Counter, error) {
+	d := &Counter{P: map[string]int64{}, N: map[string]int64{}}
+	switch {
+	case amount >= 0:
+		if c.P[self] > math.MaxInt64-amount {
+			return nil, ErrOverflow
+		}
+		d.P[self] = c.P[self] + amount
+	default:
+		if amount == math.MinInt64 || c.N[self] > math.MaxInt64+amount {
+			return nil, ErrOverflow
+		}
+		d.N[self] = c.N[self] - amount
+	}
+	return d, nil
 }
 
 // Join merges another counter state (per-replica maxima).
@@ -290,13 +309,18 @@ func (m *MVRegister) dots() []Dot {
 
 // Write replaces every value this replica has seen and returns the delta.
 func (m *MVRegister) Write(self, v string) *MVRegister {
+	delta := m.writeDelta(self, v)
+	m.Join(delta)
+	return delta
+}
+
+func (m *MVRegister) writeDelta(self, v string) *MVRegister {
 	d := m.Ctx.next(self)
 	delta := &MVRegister{Vals: map[string]string{dotKey(d): v}}
 	for _, old := range m.dots() {
 		delta.Ctx.add(old)
 	}
 	delta.Ctx.add(d)
-	m.Join(delta)
 	return delta
 }
 
@@ -336,24 +360,34 @@ type Set struct {
 
 // Add inserts e (superseding this replica's view of older adds of e).
 func (s *Set) Add(self, e string) *Set {
+	delta := s.addDelta(self, e)
+	s.Join(delta)
+	return delta
+}
+
+func (s *Set) addDelta(self, e string) *Set {
 	d := s.Ctx.next(self)
 	delta := &Set{Elems: map[string][]Dot{e: {d}}}
 	for _, old := range s.Elems[e] {
 		delta.Ctx.add(old)
 	}
 	delta.Ctx.add(d)
-	s.Join(delta)
 	return delta
 }
 
 // Remove deletes the adds of e this replica has observed; a concurrent add
 // elsewhere survives (add wins).
 func (s *Set) Remove(e string) *Set {
+	delta := s.removeDelta(e)
+	s.Join(delta)
+	return delta
+}
+
+func (s *Set) removeDelta(e string) *Set {
 	delta := &Set{}
 	for _, old := range s.Elems[e] {
 		delta.Ctx.add(old)
 	}
-	s.Join(delta)
 	return delta
 }
 
@@ -506,22 +540,45 @@ func (s *Store) object(name, kind string) (*Object, error) {
 
 // Apply performs a local update and returns the delta to replicate.
 func (s *Store) Apply(op Op) (Delta, error) {
-	o, err := s.object(op.Name, op.Kind)
+	d, err := s.Prepare(op)
 	if err != nil {
 		return Delta{}, err
+	}
+	return d, s.Merge(d)
+}
+
+// Prepare computes the delta of a local update without applying it. A
+// replica that must replicate an update before it takes effect -- so that
+// one the delivery layer refuses never exists here alone -- prepares it,
+// hands it to the delivery layer, then merges it: merging a replica's own
+// delta is exactly applying the update.
+func (s *Store) Prepare(op Op) (Delta, error) {
+	o, ok := s.objs[op.Name]
+	switch {
+	case ok && o.Kind != op.Kind:
+		return Delta{}, ErrKind
+	case !ok:
+		var err error
+		if o, err = newObject(op.Kind); err != nil {
+			return Delta{}, err
+		}
 	}
 	d := &Object{Kind: op.Kind}
 	switch {
 	case op.Kind == KindCounter && op.Action == "add":
-		d.C = o.C.Add(s.self, op.Amount)
+		c, err := o.C.addDelta(s.self, op.Amount)
+		if err != nil {
+			return Delta{}, err
+		}
+		d.C = c
 	case op.Kind == KindRegister && op.Action == "set":
-		d.R = o.R.Write(s.self, op.Value, s.clock())
+		d.R = &Register{Value: op.Value, TS: s.clock(), Node: s.self, Set: true}
 	case op.Kind == KindMVRegister && op.Action == "set":
-		d.M = o.M.Write(s.self, op.Value)
+		d.M = o.M.writeDelta(s.self, op.Value)
 	case op.Kind == KindSet && op.Action == "add":
-		d.S = o.S.Add(s.self, op.Value)
+		d.S = o.S.addDelta(s.self, op.Value)
 	case op.Kind == KindSet && op.Action == "remove":
-		d.S = o.S.Remove(op.Value)
+		d.S = o.S.removeDelta(op.Value)
 	default:
 		return Delta{}, ErrAction
 	}
