@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +65,8 @@ type autonomy struct {
 	bootstrapped bool
 	unrouted     uint64 // datagrams for replicas not (yet) in membership
 	rejected     uint64 // snapshot objects that failed validation
+	gen          uint64 // bumped whenever the replica changes (persistence)
+	persist      *persister
 
 	fmu          sync.Mutex
 	detector     *foresight.Detector
@@ -145,6 +148,11 @@ func (n *Node) setupAutonomy() error {
 	a.causal = causal.New(causal.Config{Self: a.replica})
 	a.store = crdt.NewStore(a.replica, n.clock.Now)
 	a.synced = map[string]bool{}
+	if n.cfg.DataDir != "" {
+		a.persist = &persister{path: filepath.Join(n.cfg.DataDir, replicaFile)}
+		a.persist.status.Path = a.persist.path
+		a.restoreReplica()
+	}
 	ep.HandleRaw(tagCausal, a.handleCausal)
 	n.rpcSrv.Register("crdt.snapshot", a.handleSnapshot)
 
@@ -264,6 +272,7 @@ func (a *autonomy) loop() {
 			a.healthRound(peers)
 			a.gossipRound(peers, load, uint64(adm.Queued))
 			a.syncReplicas(peers)
+			a.saveReplica(false)
 			if a.limiter != nil {
 				// The budget is per source across the whole cluster; each
 				// node enforces its share, resized as membership changes.
@@ -498,6 +507,7 @@ func (a *autonomy) flushCausalLocked() {
 		a.n.ep.SendRaw(addr, o.Payload)
 	}
 	for _, d := range a.causal.Deliveries() {
+		a.gen++
 		if delta, err := crdt.DecodeDelta(d.Payload); err == nil {
 			a.store.Merge(delta)
 		}
@@ -568,6 +578,7 @@ func (a *autonomy) installLocked(s snapshot, from string) {
 	}
 	a.causal.FastForward(s.VC)
 	a.causal.AssumeStable(s.Stable)
+	a.gen++
 	a.flushCausalLocked()
 }
 
@@ -644,6 +655,7 @@ func (n *Node) CRDTApply(op crdt.Op) (any, error) {
 	if _, err := a.causal.Broadcast(b); err != nil {
 		return nil, err
 	}
+	a.gen++
 	if err := a.store.Merge(d); err != nil {
 		return nil, err
 	}
@@ -654,12 +666,13 @@ func (n *Node) CRDTApply(op crdt.Op) (any, error) {
 
 // ReplicaStatus describes this node's replica of the replicated objects.
 type ReplicaStatus struct {
-	Replica      string       `json:"replica"`
-	Bootstrapped bool         `json:"bootstrapped"`
-	Synced       []string     `json:"synced"`
-	Unrouted     uint64       `json:"unrouted"`
-	Rejected     uint64       `json:"rejected"`
-	Delivery     causal.Stats `json:"delivery"`
+	Replica      string         `json:"replica"`
+	Bootstrapped bool           `json:"bootstrapped"`
+	Synced       []string       `json:"synced"`
+	Unrouted     uint64         `json:"unrouted"`
+	Rejected     uint64         `json:"rejected"`
+	Delivery     causal.Stats   `json:"delivery"`
+	Persist      *PersistStatus `json:"persist,omitempty"` // with a data directory
 }
 
 func (a *autonomy) replicaStatusLocked() ReplicaStatus {
@@ -669,6 +682,10 @@ func (a *autonomy) replicaStatusLocked() ReplicaStatus {
 		st.Synced = append(st.Synced, id)
 	}
 	sort.Strings(st.Synced)
+	if a.persist != nil {
+		ps := a.persist.status
+		st.Persist = &ps
+	}
 	return st
 }
 
