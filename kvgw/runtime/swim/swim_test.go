@@ -253,6 +253,56 @@ func TestDeadNodeRejoinsWithHigherIncarnation(t *testing.T) {
 	}
 }
 
+// A node that left gracefully and comes back -- a fresh process under the
+// same name, at incarnation 0 -- is readmitted, with its new metadata: it
+// out-bids the "left" its previous life announced.
+func TestLeftNodeRejoins(t *testing.T) {
+	s := cluster(t, 9, 6)
+	s.run(15 * time.Second)
+	s.nodes["n03"].Leave(s.now)
+	s.collect("n03")
+	s.run(time.Second)
+	s.crashed["n03"] = true
+	s.run(3 * time.Second)
+	if !s.allSee("n03", StateLeft, s.live()) {
+		t.Fatalf("precondition: n03 left everywhere: %v", s.view("n00"))
+	}
+	s.cfg = func(name string) Config { return Config{Meta: map[string]string{"life": "second"}} }
+	s.add("n03", "n00")
+	s.run(15 * time.Second)
+	if !s.converged() {
+		t.Fatalf("n03 never rejoined after leaving: n01 sees %v", s.view("n01"))
+	}
+	for _, o := range s.live() {
+		if m, _ := s.nodes[o].Member("n03"); m.Meta["life"] != "second" {
+			t.Fatalf("%s sees n03 with %v", o, m.Meta)
+		}
+	}
+}
+
+// A node that crashed and restarted before anyone declared it dead: peers
+// still hold its previous life, alive at a higher incarnation, and the
+// newcomer's probes answer for it. Its new metadata must still win.
+func TestQuickRestartReplacesMetadata(t *testing.T) {
+	s := cluster(t, 10, 6)
+	s.run(15 * time.Second)
+	for i := 0; i < 3; i++ { // a few metadata changes: incarnation 3
+		s.nodes["n02"].UpdateMeta(map[string]string{"life": "first", "v": fmt.Sprint(i)}, s.now)
+		s.run(time.Second)
+	}
+	s.cfg = func(name string) Config { return Config{Meta: map[string]string{"life": "second"}} }
+	s.add("n02", "n00") // same name and address, incarnation 0, no downtime
+	s.run(15 * time.Second)
+	if !s.converged() {
+		t.Fatalf("not converged: %v", s.view("n00"))
+	}
+	for _, o := range s.live() {
+		if m, _ := s.nodes[o].Member("n02"); m.Meta["life"] != "second" {
+			t.Fatalf("%s still sees n02's previous life: %v (incarnation %d)", o, m.Meta, m.Incarnation)
+		}
+	}
+}
+
 func TestGracefulLeave(t *testing.T) {
 	s := cluster(t, 5, 8)
 	s.run(15 * time.Second)
