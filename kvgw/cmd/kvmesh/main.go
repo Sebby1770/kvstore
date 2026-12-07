@@ -37,7 +37,7 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:7946", "UDP address for KTP and gossip")
 	advertise := flag.String("advertise", "", "address peers dial (default --listen)")
 	httpAddr := flag.String("http", "127.0.0.1:8090", "HTTP listen address")
-	data := flag.String("data", "", "data directory (identity key, Raft WAL); empty = ephemeral")
+	data := flag.String("data", "", "data directory (identity key, Raft WAL, replicated objects); empty = ephemeral")
 	bootstrap := flag.String("bootstrap", "", "founding control-plane voters: name=addr,name=addr,...")
 	join := flag.String("join", "", "comma-separated addresses of existing members")
 	kvnodes := flag.String("kvnodes", "", "storage ring to install if none exists (kvnode host:port list)")
