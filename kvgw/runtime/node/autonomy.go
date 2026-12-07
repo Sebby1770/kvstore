@@ -2,8 +2,8 @@ package node
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,7 +35,8 @@ import (
 //	time        PTP-style discipline of the node clock to an elected grandmaster; the HLC
 //	            reads the disciplined clock
 //	state       CRDT store replicated by causal broadcast over raw datagrams, under a
-//	            replica id that is new for every process (see newReplicaID)
+//	            replica id that is new for every process and signs everything it sends
+//	            (see newReplica)
 //	health      foresight: heartbeat probes + transport telemetry -> failure forecasts, which
 //	            steer actor placement and make a leader hand over before it is cut off
 //	latency     speculative execution with gossiped load digests (/spec/kv)
@@ -65,6 +66,7 @@ type autonomy struct {
 	bootstrapped bool
 	unrouted     uint64 // datagrams for replicas not (yet) in membership
 	rejected     uint64 // snapshot objects that failed validation
+	foreign      uint64 // delivered updates adding to another replica's state
 	gen          uint64 // bumped whenever the replica changes (persistence)
 	persist      *persister
 
@@ -144,8 +146,9 @@ func (n *Node) setupAutonomy() error {
 	}
 
 	// Replicated state.
-	a.replica = newReplicaID(n.cfg.Advertise)
-	a.causal = causal.New(causal.Config{Self: a.replica})
+	var key ed25519.PrivateKey
+	a.replica, key = newReplica(n.cfg.Advertise)
+	a.causal = causal.New(causal.Config{Self: a.replica, Key: key})
 	a.store = crdt.NewStore(a.replica, n.clock.Now)
 	a.synced = map[string]bool{}
 	if n.cfg.DataDir != "" {
@@ -197,18 +200,28 @@ func (n *Node) setupAutonomy() error {
 	return nil
 }
 
-// newReplicaID names this process's replica: its address plus 48 random
-// bits. A replica's identity must never be reused once it has replicated
-// anything. A node that restarts under its old identity would number its
-// messages from 1 again, and peers would discard them as ones they already
-// have. Its counter contributions would restart from zero, absorbed by the
-// old maximum. And its new set elements would reuse event ids peers have
-// already seen removed. So every process is a new replica; what it knew
-// before comes back through peers' snapshots (and the data directory).
-func newReplicaID(advertise string) string {
-	var b [6]byte
-	rand.Read(b[:])
-	return advertise + "#" + hex.EncodeToString(b[:])
+// newReplica makes this process's replica: a fresh Ed25519 signing key, and
+// the self-certifying name it implies (address#first 128 bits of the key's
+// SHA-256, causal.OriginOf).
+//
+// The name must never be reused once it has replicated anything. A node that
+// restarted under its old name would number its messages from 1 again, and
+// peers would discard them as ones they already have. Its counter
+// contributions would restart from zero, absorbed by the old maximum. And
+// its new set elements would reuse event ids peers have already seen
+// removed. So every process is a new replica; what it knew before comes back
+// through peers' snapshots (and the data directory).
+//
+// The key makes the name unforgeable: peers accept a replication message
+// under it only with its signature, however the message reached them, and
+// apply only updates that add to its own state (crdt.Delta.Authored). The
+// key lives only as long as the process -- as the name does.
+func newReplica(advertise string) (string, ed25519.PrivateKey) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err) // the system's randomness source failed
+	}
+	return causal.OriginOf(advertise, pub), key
 }
 
 // replicaOf is a member's replica id (members that predate replica ids
@@ -508,9 +521,19 @@ func (a *autonomy) flushCausalLocked() {
 	}
 	for _, d := range a.causal.Deliveries() {
 		a.gen++
-		if delta, err := crdt.DecodeDelta(d.Payload); err == nil {
-			a.store.Merge(delta)
+		delta, err := crdt.DecodeDelta(d.Payload)
+		if err != nil {
+			continue
 		}
+		// The delivery layer vouches for the sender (its signature); this
+		// vouches for the content. Every replica judges a delivered update
+		// the same way, so refusing one keeps them all in step.
+		if err := delta.Authored(d.Origin); err != nil {
+			a.foreign++
+			a.n.events.add("replica.foreign", fmt.Sprintf("update #%d from %s refused: %v", d.Seq, d.Origin, err))
+			continue
+		}
+		a.store.Merge(delta)
 	}
 }
 
@@ -671,13 +694,14 @@ type ReplicaStatus struct {
 	Synced       []string       `json:"synced"`
 	Unrouted     uint64         `json:"unrouted"`
 	Rejected     uint64         `json:"rejected"`
+	Foreign      uint64         `json:"foreign"` // delivered updates adding to another replica's state
 	Delivery     causal.Stats   `json:"delivery"`
 	Persist      *PersistStatus `json:"persist,omitempty"` // with a data directory
 }
 
 func (a *autonomy) replicaStatusLocked() ReplicaStatus {
 	st := ReplicaStatus{Replica: a.replica, Bootstrapped: a.bootstrapped, Synced: []string{},
-		Unrouted: a.unrouted, Rejected: a.rejected, Delivery: a.causal.Stats()}
+		Unrouted: a.unrouted, Rejected: a.rejected, Foreign: a.foreign, Delivery: a.causal.Stats()}
 	for id := range a.synced {
 		st.Synced = append(st.Synced, id)
 	}

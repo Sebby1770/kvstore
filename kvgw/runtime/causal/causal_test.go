@@ -2,6 +2,7 @@ package causal
 
 import (
 	"container/heap"
+	"crypto/ed25519"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -52,12 +53,23 @@ type cluster struct {
 }
 
 func newCluster(t *testing.T, seed uint64, n int) *cluster {
+	return newClusterOf(t, seed, n, false)
+}
+
+// newClusterOf builds n members; signed ones seal every datagram under a
+// self-certifying name.
+func newClusterOf(t *testing.T, seed uint64, n int, signed bool) *cluster {
 	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 3)), nodes: map[string]*Node{}, cut: map[string]bool{},
 		seen: map[string]VC{}, got: map[string]map[string]bool{}, past: map[string]VC{}}
 	for i := 0; i < n; i++ {
-		name := fmt.Sprintf("n%d", i)
+		cfg := Config{Self: fmt.Sprintf("n%d", i), Rand: rand.New(rand.NewPCG(seed, uint64(i)))}
+		if signed {
+			cfg.Key = testKey(seed*100 + uint64(i))
+			cfg.Self = OriginOf(cfg.Self, cfg.Key.Public().(ed25519.PublicKey))
+		}
+		name := cfg.Self
 		c.names = append(c.names, name)
-		c.nodes[name] = New(Config{Self: name, Rand: rand.New(rand.NewPCG(seed, uint64(i)))})
+		c.nodes[name] = New(cfg)
 		c.seen[name] = VC{}
 		c.got[name] = map[string]bool{}
 	}
@@ -245,6 +257,9 @@ func TestFastForward(t *testing.T) {
 func FuzzHandle(f *testing.F) {
 	f.Add(encodeData(Delivery{Origin: "x", Seq: 1, Deps: VC{"y": 2}, Payload: []byte("p")}))
 	f.Add(encodeDigest("x", VC{"x": 3}))
+	s := signer("x", 1)
+	f.Add(s.seal(encodeData(Delivery{Origin: s.cfg.Self, Seq: 1, Deps: VC{"y": 2}, Payload: []byte("p")})))
+	f.Add(s.seal(encodeDigest(s.cfg.Self, VC{s.cfg.Self: 3})))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		n := New(Config{Self: "me"})
 		n.SetPeers([]string{"x", "y"})

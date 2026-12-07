@@ -48,6 +48,7 @@ var (
 	ErrKind     = errors.New("crdt: object exists with a different kind")
 	ErrAction   = errors.New("crdt: unknown action for this kind")
 	ErrOverflow = errors.New("crdt: counter total would overflow")
+	ErrForeign  = errors.New("crdt: delta contributes on another replica's behalf")
 )
 
 // Dot is one event of one replica.
@@ -630,6 +631,53 @@ func (o *Object) validate() error {
 		}
 		if err := ctx(&o.S.Ctx); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// Authored checks that d is an update replica origin could have made itself:
+// everything it adds -- a counter total, a register write, a value or an
+// element's dot -- is origin's own. What it supersedes or removes (the dots
+// in its causal context) may be anyone's: that is what writes and removes
+// do. A delivery layer that authenticates origins (package causal's signed
+// origins) makes this the end of forging another replica's updates, not
+// just its messages. Full states (Snapshot) carry everyone's contributions
+// and are not deltas of one replica.
+func (d Delta) Authored(origin string) error {
+	o := d.Obj
+	if o == nil {
+		return errors.New("crdt: empty delta")
+	}
+	foreign := func(what, who string) error {
+		return fmt.Errorf("%w: %s by %q under %q", ErrForeign, what, who, origin)
+	}
+	if o.C != nil {
+		for _, m := range []map[string]int64{o.C.P, o.C.N} {
+			for who := range m {
+				if who != origin {
+					return foreign("counter total", who)
+				}
+			}
+		}
+	}
+	if o.R != nil && o.R.Set && o.R.Node != origin {
+		return foreign("register write", o.R.Node)
+	}
+	if o.M != nil {
+		for k := range o.M.Vals {
+			if dot, ok := parseDotKey(k); !ok || dot.Node != origin {
+				return foreign("register value", dot.Node)
+			}
+		}
+	}
+	if o.S != nil {
+		for e, ds := range o.S.Elems {
+			for _, dot := range ds {
+				if dot.Node != origin {
+					return foreign(fmt.Sprintf("add of %q", e), dot.Node)
+				}
+			}
 		}
 	}
 	return nil

@@ -448,8 +448,11 @@ const meshboardHTML = `<!doctype html>
       metric('delivered',num(d.delivered)),
       metric('waiting',num(d.buffered),'messages held for missing causal predecessors'),
       metric('repair log',num(d.logged),'kept until every member has them'),
-      metric('repaired',num(d.repaired))
+      metric('repaired',num(d.repaired)),
+      metric('origin keys',d.signed?'Ed25519':'unsigned',d.signed?'every message this replica sends is signed by its key; peers refuse anything under its name without that signature':'this replica does not sign')
     ];
+    var refused=num(d.forged)+num(st.foreign);
+    if(refused) kv.push(metric('refused',refused,num(d.forged)+' forged message(s), '+num(st.foreign)+' update(s) adding to another replica'));
     if(ps) kv.push(metric('on disk',ps.error?'error':ps.saves?bytes(ps.bytes):'not yet',ps.error||ps.path||''));
     el('replicakv').innerHTML=kv.join('');
     var objs=r.objects||{}, names=Object.keys(objs).sort();
@@ -462,6 +465,9 @@ const meshboardHTML = `<!doctype html>
     if(ps&&ps.saves) cap.push('saved '+num(ps.saves)+'× · last '+ago(ps.saved_at));
     if(num(st.rejected)) cap.push(num(st.rejected)+' snapshot object(s) rejected');
     if(num(st.unrouted)) cap.push(num(st.unrouted)+' datagram(s) awaiting membership');
+    if(num(d.forged)) cap.push(num(d.forged)+' forged message(s) refused');
+    if(num(st.foreign)) cap.push(num(st.foreign)+' update(s) made in another replica\'s name refused');
+    if(num(d.unsigned)) cap.push(num(d.unsigned)+' unsigned message(s) from pre-2.3 members');
     el('replicacap').textContent=cap.join(' · ')||'every process is a new replica; peers and the data directory bring its state back';
   }
 

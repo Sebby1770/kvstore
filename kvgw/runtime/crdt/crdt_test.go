@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
@@ -388,5 +389,56 @@ func TestHostileDeltaTotalDots(t *testing.T) {
 	b.WriteString(`}}}}`)
 	if _, err := DecodeDelta([]byte(b.String())); err == nil || !strings.Contains(err.Error(), "more than") {
 		t.Fatalf("an oversized set decoded: %v", err)
+	}
+}
+
+// Every delta a replica prepares is its own; a delta adding anything in
+// another replica's name is not, whatever it supersedes or removes.
+func TestAuthored(t *testing.T) {
+	var ts hlc.Timestamp
+	clock := func() hlc.Timestamp { ts++; return ts }
+	a, b := NewStore("a", clock), NewStore("b", clock)
+	ops := []Op{
+		{Name: "c", Kind: KindCounter, Action: "add", Amount: 5},
+		{Name: "c", Kind: KindCounter, Action: "add", Amount: -2},
+		{Name: "r", Kind: KindRegister, Action: "set", Value: "x"},
+		{Name: "m", Kind: KindMVRegister, Action: "set", Value: "x"},
+		{Name: "s", Kind: KindSet, Action: "add", Value: "e"},
+	}
+	for _, op := range ops {
+		d, err := b.Apply(op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Authored("b"); err != nil {
+			t.Fatalf("%s: b's own delta: %v", op.Name, err)
+		}
+		if err := d.Authored("a"); !errors.Is(err, ErrForeign) {
+			t.Fatalf("%s: b's delta passed as a's: %v", op.Name, err)
+		}
+		a.Merge(d)
+	}
+	// a supersedes and removes what b added: its own deltas, naming b's dots
+	// only in their context.
+	for _, op := range []Op{
+		{Name: "m", Kind: KindMVRegister, Action: "set", Value: "y"},
+		{Name: "s", Kind: KindSet, Action: "remove", Value: "e"},
+	} {
+		d, err := a.Apply(op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Authored("a"); err != nil {
+			t.Fatalf("%s: a's supersede/remove refused: %v", op.Name, err)
+		}
+	}
+	// A full state carries everyone's contributions: not one replica's delta.
+	for _, d := range a.Snapshot() {
+		if d.Name == "c" && d.Authored("a") == nil {
+			t.Fatal("a's snapshot of b's counter passed as a's own delta")
+		}
+	}
+	if (Delta{Name: "x"}).Authored("a") == nil {
+		t.Fatal("an empty delta passed")
 	}
 }
