@@ -751,6 +751,12 @@ fitted 1200 bytes. 2.3 bounds both:
   lists. It lists the origins this node is waiting on first, then the next
   ones in rotation, as many as fit. The reply is a targeted "behind" digest
   for origins where the sender knows more.
+* **Bounded names, bounded waiting.** Origin names are at most 255 bytes on
+  the wire, so every entry fits a fresh digest and the rotation always moves
+  on. Waiting origins take at most half a digest, in a rotation of their
+  own. A member can park messages that never become deliverable (sequence 2
+  of a fresh origin with no 1), but they cannot crowd out the repair of
+  honest losses (`TestParkedMessagesDoNotStallRepair`).
 
 Every datagram, signed or not, fits `MaxDatagram`. Tests run with 600
 origins and check that digests cover all of them within a rotation, and that
@@ -799,12 +805,26 @@ n1's, and n1's genuine #42 then discarded everywhere as a duplicate.
   pure function of the delta and the origin, so every replica refuses the
   same updates and they stay in step. Refusals are counted (`foreign`) and
   logged as `replica.foreign`.
+* **Bounded event numbers.** Event numbers in any delta are capped at 2^62.
+  A context claiming MaxUint64 of some replica would otherwise wrap that
+  replica's next event to 0, which counts as already seen, so its later
+  writes would vanish everywhere, its own copy included. Counter sums are
+  computed exactly and clamped to int64, and a local add that would leave
+  the range is refused.
 
 What signing does not cover, honestly:
 
 * **State transfer trusts its source.** A snapshot (from a peer over its KTP
   session, or from disk) is a merged state of many replicas. It cannot be
-  checked per author, and its delivered vector is taken as given.
+  checked per author, and its delivered vector is taken as given. A member
+  serving a snapshot that names a replica's future sequence numbers makes the
+  installer discard that replica's genuine messages as duplicates.
+* **A replica can equivocate on its own stream.** It can sign two different
+  messages with one sequence number and send one to each half of the
+  cluster. Each member delivers the first it sees, and anti-entropy compares
+  only sequence numbers, so the halves keep different versions. Both are
+  signed, so the act is attributable, but nothing detects it today: that
+  would take digests of message contents.
 * **A member can over-claim in what it supersedes.** A context naming dots it
   never saw would hide those values. It can also stamp an LWW write far in
   the future. Neither can be judged the same way by every replica without

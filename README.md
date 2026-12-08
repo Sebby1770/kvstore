@@ -712,7 +712,8 @@ prefix (`memcmp`; empty prefix = full scan). Inserts that would return
 - **Replicated-object state transfer trusts its source.** Messages are signed
   and their updates checked for authorship, but a snapshot (from a peer, or
   from disk) is taken as given. A member can also supersede values it never
-  saw, or stamp a last-writer-wins register far in the future.
+  saw, stamp a last-writer-wins register far in the future, or equivocate on
+  its own stream (two signed messages with one sequence number).
   `docs/ARCHITECTURE.md` (2.3) lists what signing covers and what it does
   not. Without `--data`, objects live in memory: a node rebuilds them from
   peers, but a whole-cluster restart loses them.

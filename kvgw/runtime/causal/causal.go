@@ -174,6 +174,7 @@ type Node struct {
 	sentDeps  VC     // delivered vector covered by this node's last message
 	floor     VC     // every member was known (to a snapshot's source) to have this
 	cursor    string // digest rotation: origins after this one come next
+	wcursor   string // the same, among origins this node is waiting on
 	delivered VC
 	buffer    map[string]map[uint64]*held
 	nbuf      int
@@ -210,6 +211,9 @@ func New(cfg Config) *Node {
 	}
 	if cfg.MaxDatagram <= 0 {
 		cfg.MaxDatagram = 1200
+	}
+	if len(cfg.Self) > maxName {
+		panic("causal: Config.Self is longer than peers accept")
 	}
 	n := &Node{cfg: cfg, delivered: VC{}, floor: VC{}, buffer: map[string]map[uint64]*held{},
 		log: map[string]map[uint64][]byte{}, matrix: vtime.NewMatrix(cfg.Self)}
@@ -467,6 +471,7 @@ func (n *Node) Handle(from string, b []byte) error {
 // sized far above any honest cluster.
 const (
 	maxOrigins   = 1 << 16 // distinct origins tracked (one per member incarnation)
+	maxName      = 255     // bytes in an origin name (an address, "#", a key digest)
 	maxVCEntries = 4096    // origins named by one datagram
 	maxDeps      = 256     // dependencies named by one message
 )
@@ -568,50 +573,49 @@ func (n *Node) Tick() {
 }
 
 // digest picks the origins for one digest datagram: those this node is
-// waiting on (it holds later messages from them), then the next ones in
-// rotation, as many as fit. A digest speaks only for the origins it names,
-// so splitting the vector clock across datagrams loses nothing.
+// waiting on (it holds later messages from them, in up to half the room),
+// then the next ones in rotation, as many as fit. A digest speaks only for
+// the origins it names, so splitting the vector clock across datagrams
+// loses nothing.
 func (n *Node) digest() VC {
 	vc := VC{}
-	size := 2 + 10 + len(n.cfg.Self) + 3 + n.sealSize() // tag, type, sender, entry count, seal
-	add := func(o string) bool {
-		if _, dup := vc[o]; dup {
-			return true
+	header := 2 + 10 + len(n.cfg.Self) + 3 + n.sealSize() // tag, type, sender, entry count, seal
+	size := header
+	// rotate lists names in turn after *cursor, as many as fit under limit.
+	// Names are bounded (maxName), so every one fits a fresh digest: the
+	// rotation always moves on.
+	rotate := func(names []string, cursor *string, limit int) {
+		sort.Strings(names)
+		start := sort.SearchStrings(names, *cursor)
+		if start < len(names) && names[start] == *cursor {
+			start++
 		}
-		sz := 10 + len(o) + 10
-		if size+sz > n.cfg.MaxDatagram || len(vc) >= maxVCEntries {
-			return false
+		for i := 0; i < len(names); i++ {
+			o := names[(start+i)%len(names)]
+			if _, dup := vc[o]; !dup {
+				sz := 10 + len(o) + 10
+				if size+sz > limit || len(vc) >= maxVCEntries {
+					return
+				}
+				size += sz
+				vc[o] = n.delivered[o]
+			}
+			*cursor = o
 		}
-		size += sz
-		vc[o] = n.delivered[o]
-		return true
 	}
+	// Origins this node is waiting on go first, in at most half the room
+	// and in a rotation of their own: a member can park messages that will
+	// never become deliverable, and they must not crowd out the rest.
 	waiting := make([]string, 0, len(n.buffer))
 	for o := range n.buffer {
 		waiting = append(waiting, o)
 	}
-	sort.Strings(waiting)
-	for _, o := range waiting {
-		if !add(o) {
-			return vc
-		}
-	}
+	rotate(waiting, &n.wcursor, header+(n.cfg.MaxDatagram-header)/2)
 	all := make([]string, 0, len(n.delivered))
 	for o := range n.delivered {
 		all = append(all, o)
 	}
-	sort.Strings(all)
-	start := sort.SearchStrings(all, n.cursor)
-	if start < len(all) && all[start] == n.cursor {
-		start++
-	}
-	for i := 0; i < len(all); i++ {
-		o := all[(start+i)%len(all)]
-		if !add(o) {
-			break
-		}
-		n.cursor = o
-	}
+	rotate(all, &n.cursor, n.cfg.MaxDatagram)
 	return vc
 }
 
@@ -754,7 +758,16 @@ func (r *reader) bytes(n uint64) []byte {
 	return out
 }
 
-func (r *reader) str() string { return string(r.bytes(r.varint())) }
+// str reads a name: anything longer than maxName is refused, so a member
+// cannot mint an origin whose digest entry crowds out everyone else's.
+func (r *reader) str() string {
+	n := r.varint()
+	if n > maxName {
+		r.err = true
+		return ""
+	}
+	return string(r.bytes(n))
+}
 
 func (r *reader) vc() VC {
 	n := r.varint()

@@ -77,6 +77,19 @@ name, and the mesh control room shows every self-managing layer.
   room for the signature.
 - Snapshots carry the source's stability vector (`stable`).
 - `identity.key` is written atomically.
+- Hostile-input bounds:
+  - Origin names are at most 255 bytes on the wire.
+  - Waiting origins take at most half of a digest.
+  - CRDT event numbers are capped at 2^62.
+  - Counter sums saturate at the int64 limits instead of wrapping.
+
+### Known limits
+
+- A replica can equivocate on its own stream: two signed messages with one
+  sequence number, each sent to part of the cluster. Signing makes this
+  attributable, but nothing detects it.
+- Snapshots are trusted, not verified per author.
+- `docs/ARCHITECTURE.md` (2.3) lists what signing does and does not cover.
 
 ## [2.2.0] — 2026-11-09
 

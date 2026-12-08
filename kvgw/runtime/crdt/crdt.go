@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -202,6 +203,9 @@ func (c *Counter) Add(self string, amount int64) *Counter {
 // would wrap around is refused.
 func (c *Counter) addDelta(self string, amount int64) (*Counter, error) {
 	d := &Counter{P: map[string]int64{}, N: map[string]int64{}}
+	if v := new(big.Int).Add(c.exact(), big.NewInt(amount)); !v.IsInt64() {
+		return nil, ErrOverflow // the count itself would leave the int64 range
+	}
 	switch {
 	case amount >= 0:
 		if c.P[self] > math.MaxInt64-amount {
@@ -228,16 +232,32 @@ func (c *Counter) Join(o *Counter) {
 	}
 }
 
-// Value is the count.
-func (c *Counter) Value() int64 {
-	var v int64
+// exact is the count without overflow.
+func (c *Counter) exact() *big.Int {
+	v := new(big.Int)
 	for _, x := range c.P {
-		v += x
+		v.Add(v, big.NewInt(x))
 	}
 	for _, x := range c.N {
-		v -= x
+		v.Sub(v, big.NewInt(x))
 	}
 	return v
+}
+
+// Value is the count, clamped to the int64 range: each replica refuses
+// updates that would take it out, but concurrent ones on different replicas
+// can still add up past it -- and wrapping around would turn a huge count
+// into a negative one.
+func (c *Counter) Value() int64 {
+	v := c.exact()
+	switch {
+	case v.IsInt64():
+		return v.Int64()
+	case v.Sign() > 0:
+		return math.MaxInt64
+	default:
+		return math.MinInt64
+	}
 }
 
 // ---- last-writer-wins register ----
@@ -583,6 +603,10 @@ func (s *Store) Prepare(op Op) (Delta, error) {
 	default:
 		return Delta{}, ErrAction
 	}
+	// What peers would refuse is refused here, before it is replicated.
+	if err := d.validate(); err != nil {
+		return Delta{}, err
+	}
 	return Delta{Name: op.Name, Obj: d}, nil
 }
 
@@ -595,14 +619,36 @@ const (
 	maxCloud     = 1024    // out-of-order dots in one causal context
 	maxDots      = 1024    // dots on one set element, or values in one MV register
 	maxTotalDots = 1 << 16 // dots across a whole object: joins check each against the cloud
+	// maxDotSeq bounds any event number a delta names. A replica's events on
+	// one object never come near it, and a causal context claiming
+	// MaxUint64 of some replica would make that replica's next event wrap to
+	// 0 -- already seen, so every write it makes after is silently dropped,
+	// even on its own copy.
+	maxDotSeq = 1 << 62
 )
 
 // validate rejects deltas no honest replica produces, before they touch the
 // store: malformed dot keys and oversized dot collections.
 func (o *Object) validate() error {
+	seq := func(s uint64) error {
+		if s > maxDotSeq {
+			return fmt.Errorf("crdt: event number %d is beyond any replica's (limit %d)", s, uint64(maxDotSeq))
+		}
+		return nil
+	}
 	ctx := func(c *Context) error {
 		if len(c.Cloud) > maxCloud {
 			return fmt.Errorf("crdt: causal context has %d out-of-order dots (limit %d)", len(c.Cloud), maxCloud)
+		}
+		for _, s := range c.VV {
+			if err := seq(s); err != nil {
+				return err
+			}
+		}
+		for _, d := range c.Cloud {
+			if err := seq(d.Seq); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -611,8 +657,12 @@ func (o *Object) validate() error {
 			return fmt.Errorf("crdt: register has %d concurrent values (limit %d)", len(o.M.Vals), maxDots)
 		}
 		for k := range o.M.Vals {
-			if _, ok := parseDotKey(k); !ok {
+			d, ok := parseDotKey(k)
+			if !ok {
 				return fmt.Errorf("crdt: malformed dot key %q", k)
+			}
+			if err := seq(d.Seq); err != nil {
+				return err
 			}
 		}
 		if err := ctx(&o.M.Ctx); err != nil {
@@ -627,6 +677,11 @@ func (o *Object) validate() error {
 			}
 			if total += len(ds); total > maxTotalDots {
 				return fmt.Errorf("crdt: set carries more than %d dots", maxTotalDots)
+			}
+			for _, d := range ds {
+				if err := seq(d.Seq); err != nil {
+					return err
+				}
 			}
 		}
 		if err := ctx(&o.S.Ctx); err != nil {

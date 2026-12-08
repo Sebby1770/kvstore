@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"strings"
@@ -440,5 +441,63 @@ func TestAuthored(t *testing.T) {
 	}
 	if (Delta{Name: "x"}).Authored("a") == nil {
 		t.Fatal("an empty delta passed")
+	}
+}
+
+// A causal context claiming every event of some replica (the 2.3 review's
+// over-claim) would wrap that replica's next event number to 0 and silence
+// all its later writes, its own copy included. Such event numbers are
+// refused.
+func TestEventNumbersBounded(t *testing.T) {
+	huge := uint64(1<<64 - 1)
+	for _, obj := range []*Object{
+		{Kind: KindSet, S: &Set{Ctx: Context{VV: map[string]uint64{"v": huge}}}},
+		{Kind: KindMVRegister, M: &MVRegister{Ctx: Context{VV: map[string]uint64{"v": huge}}}},
+		{Kind: KindSet, S: &Set{Ctx: Context{Cloud: []Dot{{Node: "v", Seq: huge}}}}},
+		{Kind: KindSet, S: &Set{Elems: map[string][]Dot{"e": {{Node: "m", Seq: huge}}}}},
+		{Kind: KindMVRegister, M: &MVRegister{Vals: map[string]string{dotKey(Dot{Node: "m", Seq: huge}): "x"}}},
+	} {
+		v := NewStore("v", func() hlc.Timestamp { return 1 })
+		if err := v.Merge(Delta{Name: "o", Obj: obj}); err == nil {
+			t.Fatalf("event number %d accepted in %s", huge, obj.Kind)
+		}
+	}
+	// Below the bound, the replica keeps writing; at it, a write fails
+	// loudly before it is prepared -- never silently.
+	v := NewStore("v", func() hlc.Timestamp { return 1 })
+	claim := &Object{Kind: KindSet, S: &Set{Ctx: Context{VV: map[string]uint64{"v": maxDotSeq - 1}}}}
+	if err := v.Merge(Delta{Name: "o", Obj: claim}); err != nil {
+		t.Fatal(err)
+	}
+	add := Op{Name: "o", Kind: KindSet, Action: "add", Value: "e"}
+	if _, err := v.Apply(add); err != nil {
+		t.Fatal(err)
+	}
+	if _, val, _ := v.Get("o"); fmt.Sprint(val) != "[e]" {
+		t.Fatalf("after a large claim, v's own write: %v", val)
+	}
+	if _, err := v.Prepare(add); err == nil {
+		t.Fatal("a write past the event-number bound was prepared")
+	}
+}
+
+// Concurrent adds on two replicas, each within range, can sum past int64:
+// the count saturates instead of wrapping negative, and a further local add
+// past the range is refused.
+func TestCounterSumDoesNotWrap(t *testing.T) {
+	a, b := &Counter{}, &Counter{}
+	a.Join(a.Add("a", math.MaxInt64-1))
+	b.Join(b.Add("b", math.MaxInt64-1))
+	a.Join(b)
+	if v := a.Value(); v != math.MaxInt64 {
+		t.Fatalf("sum of two near-max totals: %d", v)
+	}
+	c := &Counter{}
+	c.Add("c", math.MaxInt64-5)
+	if _, err := c.addDelta("d", 10); err != ErrOverflow {
+		t.Fatalf("an add taking the count past int64: %v", err)
+	}
+	if _, err := c.addDelta("d", -10); err != nil {
+		t.Fatalf("a subtraction within range: %v", err)
 	}
 }

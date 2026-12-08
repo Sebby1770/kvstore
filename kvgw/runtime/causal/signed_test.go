@@ -256,3 +256,83 @@ func TestSignedDatagramsStayBounded(t *testing.T) {
 		}
 	}
 }
+
+// ---- regressions from the 2.3 review ----
+
+// A member cannot mint an origin whose name crowds every other origin out
+// of digests: names past maxName are refused on the wire.
+func TestLongOriginNamesRefused(t *testing.T) {
+	k := testKey(77)
+	long := OriginOf(strings.Repeat("0", 1100), k.Public().(ed25519.PublicKey))
+	m := &Node{cfg: Config{Self: long, Key: k}, pub: k.Public().(ed25519.PublicKey)} // New refuses the name
+	dg := m.seal(encodeData(Delivery{Origin: long, Seq: 1, Payload: []byte("x")}))
+	b := signer("b", 2)
+	if err := b.Handle(long, dg); err == nil || b.Stats().Malformed != 1 {
+		t.Fatalf("a %d-byte origin name was accepted: %v", len(long), err)
+	}
+	dep := encodeData(Delivery{Origin: "legacy", Seq: 1, Deps: VC{strings.Repeat("d", maxName+1): 1}})
+	if err := b.Handle("legacy", dep); err == nil {
+		t.Fatal("an over-long dependency name was accepted")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("New accepted a name peers would refuse")
+		}
+	}()
+	New(Config{Self: long, Key: k})
+}
+
+// Messages that can never be delivered (a member parks seq 2 under many
+// fresh origins of its own) fill every node's buffer with origins it waits
+// on forever. They must not crowd honest origins out of digests: a message
+// lost on the way to one member is still repaired.
+func TestParkedMessagesDoNotStallRepair(t *testing.T) {
+	a, b, c := signer("10.0.0.1:7000", 1), signer("10.0.0.2:7000", 2), signer("10.0.0.3:7000", 3)
+	all := []*Node{a, b, c}
+	byName := map[string]*Node{}
+	var names []string
+	for _, n := range all {
+		names = append(names, n.cfg.Self)
+		byName[n.cfg.Self] = n
+	}
+	for _, n := range all {
+		n.SetPeers(names)
+	}
+	for i := 0; i < 300; i++ {
+		k := testKey(uint64(5000 + i))
+		name := OriginOf(fmt.Sprintf("10.9.%d.%d:7000", i/250, i%250), k.Public().(ed25519.PublicKey))
+		m := &Node{cfg: Config{Self: name, Key: k}, pub: k.Public().(ed25519.PublicKey)}
+		dg := m.seal(encodeData(Delivery{Origin: name, Seq: 2, Payload: []byte("parked")}))
+		for _, n := range all {
+			if err := n.Handle(name, dg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	a.Broadcast([]byte("tail"))
+	for _, o := range a.Outbox() {
+		if o.To == b.cfg.Self { // c loses it
+			b.Handle(a.cfg.Self, o.Payload)
+		}
+	}
+	for i := 0; i < 100 && c.Delivered()[a.cfg.Self] < 1; i++ {
+		for _, n := range all {
+			n.Tick()
+		}
+		for moved := true; moved; {
+			moved = false
+			for _, n := range all {
+				for _, o := range n.Outbox() {
+					if len(o.Payload) > n.cfg.MaxDatagram {
+						t.Fatalf("datagram of %d bytes", len(o.Payload))
+					}
+					byName[o.To].Handle(n.cfg.Self, o.Payload)
+					moved = true
+				}
+			}
+		}
+	}
+	if got := c.Delivered()[a.cfg.Self]; got != 1 {
+		t.Fatalf("c has %d of a's 1 message with 300 parked origins (buffered %d)", got, c.Stats().Buffered)
+	}
+}
