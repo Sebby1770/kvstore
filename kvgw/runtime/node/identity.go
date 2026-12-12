@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 const identityPEMType = "KVMESH ED25519 PRIVATE KEY"
@@ -34,15 +33,8 @@ func loadOrCreateIdentity(path string) (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
 	data := pem.EncodeToMemory(&pem.Block{Type: identityPEMType, Bytes: priv.Seed()})
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := writeFileAtomic(path, data, 0o600); err != nil {
 		return nil, err
 	}
 	return priv, nil

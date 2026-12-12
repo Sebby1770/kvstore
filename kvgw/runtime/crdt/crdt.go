@@ -27,6 +27,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,8 +46,10 @@ const (
 
 // Errors.
 var (
-	ErrKind   = errors.New("crdt: object exists with a different kind")
-	ErrAction = errors.New("crdt: unknown action for this kind")
+	ErrKind     = errors.New("crdt: object exists with a different kind")
+	ErrAction   = errors.New("crdt: unknown action for this kind")
+	ErrOverflow = errors.New("crdt: counter total would overflow")
+	ErrForeign  = errors.New("crdt: delta contributes on another replica's behalf")
 )
 
 // Dot is one event of one replica.
@@ -186,15 +190,35 @@ func (c *Counter) init() {
 // Add applies a signed amount as replica self and returns the delta.
 func (c *Counter) Add(self string, amount int64) *Counter {
 	c.init()
-	d := &Counter{P: map[string]int64{}, N: map[string]int64{}}
-	if amount >= 0 {
-		c.P[self] += amount
-		d.P[self] = c.P[self]
-	} else {
-		c.N[self] -= amount
-		d.N[self] = c.N[self]
+	d, err := c.addDelta(self, amount)
+	if err != nil {
+		return &Counter{}
 	}
+	c.Join(d)
 	return d
+}
+
+// addDelta is the delta of adding amount as replica self, without applying
+// it. A replica's totals only grow (the join keeps maxima), so one that
+// would wrap around is refused.
+func (c *Counter) addDelta(self string, amount int64) (*Counter, error) {
+	d := &Counter{P: map[string]int64{}, N: map[string]int64{}}
+	if v := new(big.Int).Add(c.exact(), big.NewInt(amount)); !v.IsInt64() {
+		return nil, ErrOverflow // the count itself would leave the int64 range
+	}
+	switch {
+	case amount >= 0:
+		if c.P[self] > math.MaxInt64-amount {
+			return nil, ErrOverflow
+		}
+		d.P[self] = c.P[self] + amount
+	default:
+		if amount == math.MinInt64 || c.N[self] > math.MaxInt64+amount {
+			return nil, ErrOverflow
+		}
+		d.N[self] = c.N[self] - amount
+	}
+	return d, nil
 }
 
 // Join merges another counter state (per-replica maxima).
@@ -208,16 +232,32 @@ func (c *Counter) Join(o *Counter) {
 	}
 }
 
-// Value is the count.
-func (c *Counter) Value() int64 {
-	var v int64
+// exact is the count without overflow.
+func (c *Counter) exact() *big.Int {
+	v := new(big.Int)
 	for _, x := range c.P {
-		v += x
+		v.Add(v, big.NewInt(x))
 	}
 	for _, x := range c.N {
-		v -= x
+		v.Sub(v, big.NewInt(x))
 	}
 	return v
+}
+
+// Value is the count, clamped to the int64 range: each replica refuses
+// updates that would take it out, but concurrent ones on different replicas
+// can still add up past it -- and wrapping around would turn a huge count
+// into a negative one.
+func (c *Counter) Value() int64 {
+	v := c.exact()
+	switch {
+	case v.IsInt64():
+		return v.Int64()
+	case v.Sign() > 0:
+		return math.MaxInt64
+	default:
+		return math.MinInt64
+	}
 }
 
 // ---- last-writer-wins register ----
@@ -290,13 +330,18 @@ func (m *MVRegister) dots() []Dot {
 
 // Write replaces every value this replica has seen and returns the delta.
 func (m *MVRegister) Write(self, v string) *MVRegister {
+	delta := m.writeDelta(self, v)
+	m.Join(delta)
+	return delta
+}
+
+func (m *MVRegister) writeDelta(self, v string) *MVRegister {
 	d := m.Ctx.next(self)
 	delta := &MVRegister{Vals: map[string]string{dotKey(d): v}}
 	for _, old := range m.dots() {
 		delta.Ctx.add(old)
 	}
 	delta.Ctx.add(d)
-	m.Join(delta)
 	return delta
 }
 
@@ -336,24 +381,34 @@ type Set struct {
 
 // Add inserts e (superseding this replica's view of older adds of e).
 func (s *Set) Add(self, e string) *Set {
+	delta := s.addDelta(self, e)
+	s.Join(delta)
+	return delta
+}
+
+func (s *Set) addDelta(self, e string) *Set {
 	d := s.Ctx.next(self)
 	delta := &Set{Elems: map[string][]Dot{e: {d}}}
 	for _, old := range s.Elems[e] {
 		delta.Ctx.add(old)
 	}
 	delta.Ctx.add(d)
-	s.Join(delta)
 	return delta
 }
 
 // Remove deletes the adds of e this replica has observed; a concurrent add
 // elsewhere survives (add wins).
 func (s *Set) Remove(e string) *Set {
+	delta := s.removeDelta(e)
+	s.Join(delta)
+	return delta
+}
+
+func (s *Set) removeDelta(e string) *Set {
 	delta := &Set{}
 	for _, old := range s.Elems[e] {
 		delta.Ctx.add(old)
 	}
-	s.Join(delta)
 	return delta
 }
 
@@ -506,24 +561,51 @@ func (s *Store) object(name, kind string) (*Object, error) {
 
 // Apply performs a local update and returns the delta to replicate.
 func (s *Store) Apply(op Op) (Delta, error) {
-	o, err := s.object(op.Name, op.Kind)
+	d, err := s.Prepare(op)
 	if err != nil {
 		return Delta{}, err
+	}
+	return d, s.Merge(d)
+}
+
+// Prepare computes the delta of a local update without applying it. A
+// replica that must replicate an update before it takes effect -- so that
+// one the delivery layer refuses never exists here alone -- prepares it,
+// hands it to the delivery layer, then merges it: merging a replica's own
+// delta is exactly applying the update.
+func (s *Store) Prepare(op Op) (Delta, error) {
+	o, ok := s.objs[op.Name]
+	switch {
+	case ok && o.Kind != op.Kind:
+		return Delta{}, ErrKind
+	case !ok:
+		var err error
+		if o, err = newObject(op.Kind); err != nil {
+			return Delta{}, err
+		}
 	}
 	d := &Object{Kind: op.Kind}
 	switch {
 	case op.Kind == KindCounter && op.Action == "add":
-		d.C = o.C.Add(s.self, op.Amount)
+		c, err := o.C.addDelta(s.self, op.Amount)
+		if err != nil {
+			return Delta{}, err
+		}
+		d.C = c
 	case op.Kind == KindRegister && op.Action == "set":
-		d.R = o.R.Write(s.self, op.Value, s.clock())
+		d.R = &Register{Value: op.Value, TS: s.clock(), Node: s.self, Set: true}
 	case op.Kind == KindMVRegister && op.Action == "set":
-		d.M = o.M.Write(s.self, op.Value)
+		d.M = o.M.writeDelta(s.self, op.Value)
 	case op.Kind == KindSet && op.Action == "add":
-		d.S = o.S.Add(s.self, op.Value)
+		d.S = o.S.addDelta(s.self, op.Value)
 	case op.Kind == KindSet && op.Action == "remove":
-		d.S = o.S.Remove(op.Value)
+		d.S = o.S.removeDelta(op.Value)
 	default:
 		return Delta{}, ErrAction
+	}
+	// What peers would refuse is refused here, before it is replicated.
+	if err := d.validate(); err != nil {
+		return Delta{}, err
 	}
 	return Delta{Name: op.Name, Obj: d}, nil
 }
@@ -537,14 +619,36 @@ const (
 	maxCloud     = 1024    // out-of-order dots in one causal context
 	maxDots      = 1024    // dots on one set element, or values in one MV register
 	maxTotalDots = 1 << 16 // dots across a whole object: joins check each against the cloud
+	// maxDotSeq bounds any event number a delta names. A replica's events on
+	// one object never come near it, and a causal context claiming
+	// MaxUint64 of some replica would make that replica's next event wrap to
+	// 0 -- already seen, so every write it makes after is silently dropped,
+	// even on its own copy.
+	maxDotSeq = 1 << 62
 )
 
 // validate rejects deltas no honest replica produces, before they touch the
 // store: malformed dot keys and oversized dot collections.
 func (o *Object) validate() error {
+	seq := func(s uint64) error {
+		if s > maxDotSeq {
+			return fmt.Errorf("crdt: event number %d is beyond any replica's (limit %d)", s, uint64(maxDotSeq))
+		}
+		return nil
+	}
 	ctx := func(c *Context) error {
 		if len(c.Cloud) > maxCloud {
 			return fmt.Errorf("crdt: causal context has %d out-of-order dots (limit %d)", len(c.Cloud), maxCloud)
+		}
+		for _, s := range c.VV {
+			if err := seq(s); err != nil {
+				return err
+			}
+		}
+		for _, d := range c.Cloud {
+			if err := seq(d.Seq); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -553,8 +657,12 @@ func (o *Object) validate() error {
 			return fmt.Errorf("crdt: register has %d concurrent values (limit %d)", len(o.M.Vals), maxDots)
 		}
 		for k := range o.M.Vals {
-			if _, ok := parseDotKey(k); !ok {
+			d, ok := parseDotKey(k)
+			if !ok {
 				return fmt.Errorf("crdt: malformed dot key %q", k)
+			}
+			if err := seq(d.Seq); err != nil {
+				return err
 			}
 		}
 		if err := ctx(&o.M.Ctx); err != nil {
@@ -570,9 +678,61 @@ func (o *Object) validate() error {
 			if total += len(ds); total > maxTotalDots {
 				return fmt.Errorf("crdt: set carries more than %d dots", maxTotalDots)
 			}
+			for _, d := range ds {
+				if err := seq(d.Seq); err != nil {
+					return err
+				}
+			}
 		}
 		if err := ctx(&o.S.Ctx); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// Authored checks that d is an update replica origin could have made itself:
+// everything it adds -- a counter total, a register write, a value or an
+// element's dot -- is origin's own. What it supersedes or removes (the dots
+// in its causal context) may be anyone's: that is what writes and removes
+// do. A delivery layer that authenticates origins (package causal's signed
+// origins) makes this the end of forging another replica's updates, not
+// just its messages. Full states (Snapshot) carry everyone's contributions
+// and are not deltas of one replica.
+func (d Delta) Authored(origin string) error {
+	o := d.Obj
+	if o == nil {
+		return errors.New("crdt: empty delta")
+	}
+	foreign := func(what, who string) error {
+		return fmt.Errorf("%w: %s by %q under %q", ErrForeign, what, who, origin)
+	}
+	if o.C != nil {
+		for _, m := range []map[string]int64{o.C.P, o.C.N} {
+			for who := range m {
+				if who != origin {
+					return foreign("counter total", who)
+				}
+			}
+		}
+	}
+	if o.R != nil && o.R.Set && o.R.Node != origin {
+		return foreign("register write", o.R.Node)
+	}
+	if o.M != nil {
+		for k := range o.M.Vals {
+			if dot, ok := parseDotKey(k); !ok || dot.Node != origin {
+				return foreign("register value", dot.Node)
+			}
+		}
+	}
+	if o.S != nil {
+		for e, ds := range o.S.Elems {
+			for _, dot := range ds {
+				if dot.Node != origin {
+					return foreign(fmt.Sprintf("add of %q", e), dot.Node)
+				}
+			}
 		}
 	}
 	return nil

@@ -78,10 +78,21 @@ type mesh struct {
 	kv    map[string]*memKV
 	nodes map[string]*Node
 	boot  []string
+	dirs  map[string]string // per-node data directories (durable meshes)
 }
 
-func newMesh(t *testing.T, n int) *mesh {
-	m := &mesh{t: t, net: simnet.New(1), kv: map[string]*memKV{}, nodes: map[string]*Node{}}
+func newMesh(t *testing.T, n int) *mesh { return newMeshWith(t, n, false) }
+
+// newDurableMesh gives every node a data directory that outlives restarts.
+func newDurableMesh(t *testing.T, n int) *mesh { return newMeshWith(t, n, true) }
+
+func newMeshWith(t *testing.T, n int, durable bool) *mesh {
+	m := &mesh{t: t, net: simnet.New(1), kv: map[string]*memKV{}, nodes: map[string]*Node{}, dirs: map[string]string{}}
+	if durable {
+		for i := 1; i <= n; i++ {
+			m.dirs[fmt.Sprintf("n%d", i)] = t.TempDir()
+		}
+	}
 	m.net.SetDefaultLink(simnet.Link{Latency: 2 * time.Millisecond, Jitter: time.Millisecond})
 	for i := 1; i <= 3; i++ {
 		a := fmt.Sprintf("kv%d", i)
@@ -104,7 +115,7 @@ func (m *mesh) start(name string, boot, join []string) *Node {
 	}
 	nd, err := Start(Config{Name: name, PacketConn: pc, Resolve: simnet.Resolve, ClusterKey: []byte("mesh-test"),
 		Bootstrap: boot, Join: join, KVNodes: []string{"kv1", "kv2", "kv3"}, RF: 3, R: 2, W: 2,
-		Heartbeat: -1, TickInterval: 50 * time.Millisecond, ProbeInterval: 200 * time.Millisecond,
+		Heartbeat: -1, TickInterval: 50 * time.Millisecond, ProbeInterval: 200 * time.Millisecond, DataDir: m.dirs[name],
 		KVNode: func(a string) kv.Node { return m.kv[a] }})
 	if err != nil {
 		m.t.Fatalf("start %s: %v", name, err)

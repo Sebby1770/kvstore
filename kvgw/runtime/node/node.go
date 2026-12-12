@@ -52,7 +52,7 @@ type Config struct {
 	Advertise     string // address peers dial (default Listen)
 	HTTP          string // HTTP listen address ("" = no HTTP server; use Handler)
 	HTTPAdvertise string // HTTP address shown to peers (default HTTP)
-	DataDir       string // identity key + Raft WAL ("" = ephemeral, in memory)
+	DataDir       string // identity key, Raft WAL, replicated objects ("" = ephemeral, in memory)
 
 	ClusterKey []byte
 	Insecure   bool   // KTP without AEAD (debugging only)
@@ -365,6 +365,7 @@ func (n *Node) Close() error {
 	n.swim.stop()
 	n.ctl.Stop()
 	n.raftTx.close()
+	n.auto.saveReplica(true) // the clean-shutdown copy (a crash keeps the last periodic one)
 	n.auto.close()
 	err := n.ep.Close()
 	n.wg.Wait()

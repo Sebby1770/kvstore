@@ -110,11 +110,16 @@ func (g *Gossip) Round(peers []string) []Outgoing {
 	}
 	g.rng.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
 	targets = targets[:min(g.fanout, len(targets))]
+	// Freshest first. Equal timestamps are common (coarse clocks, bursts of
+	// updates), so ties are broken by the seeded rng rather than by map
+	// iteration order: fair across rounds, and reproducible for a given seed.
 	others := make([]Digest, 0, len(g.table))
 	for _, d := range g.table {
 		others = append(others, d)
 	}
-	sort.Slice(others, func(i, j int) bool { return others[i].At > others[j].At })
+	sort.Slice(others, func(i, j int) bool { return others[i].Addr < others[j].Addr })
+	g.rng.Shuffle(len(others), func(i, j int) { others[i], others[j] = others[j], others[i] })
+	sort.SliceStable(others, func(i, j int) bool { return others[i].At > others[j].At })
 	batch := append([]Digest{g.self}, others[:min(len(others), g.maxSend-1)]...)
 	b, _ := json.Marshal(batch)
 	payload := append([]byte{Tag, msgDigests}, b...)

@@ -2,6 +2,7 @@ package causal
 
 import (
 	"container/heap"
+	"crypto/ed25519"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -46,15 +47,29 @@ type cluster struct {
 	// per-node record of deliveries, to check order
 	seen map[string]VC
 	got  map[string]map[string]bool
+	// each message's full causal past (what its sender had delivered): the
+	// wire names only part of it, delivery must respect all of it
+	past map[string]VC
 }
 
 func newCluster(t *testing.T, seed uint64, n int) *cluster {
+	return newClusterOf(t, seed, n, false)
+}
+
+// newClusterOf builds n members; signed ones seal every datagram under a
+// self-certifying name.
+func newClusterOf(t *testing.T, seed uint64, n int, signed bool) *cluster {
 	c := &cluster{t: t, rng: rand.New(rand.NewPCG(seed, 3)), nodes: map[string]*Node{}, cut: map[string]bool{},
-		seen: map[string]VC{}, got: map[string]map[string]bool{}}
+		seen: map[string]VC{}, got: map[string]map[string]bool{}, past: map[string]VC{}}
 	for i := 0; i < n; i++ {
-		name := fmt.Sprintf("n%d", i)
+		cfg := Config{Self: fmt.Sprintf("n%d", i), Rand: rand.New(rand.NewPCG(seed, uint64(i)))}
+		if signed {
+			cfg.Key = testKey(seed*100 + uint64(i))
+			cfg.Self = OriginOf(cfg.Self, cfg.Key.Public().(ed25519.PublicKey))
+		}
+		name := cfg.Self
 		c.names = append(c.names, name)
-		c.nodes[name] = New(Config{Self: name, Rand: rand.New(rand.NewPCG(seed, uint64(i)))})
+		c.nodes[name] = New(cfg)
 		c.seen[name] = VC{}
 		c.got[name] = map[string]bool{}
 	}
@@ -69,13 +84,18 @@ func (c *cluster) record(at string, d Delivery) {
 	if d.Seq != prev[d.Origin]+1 {
 		c.t.Fatalf("%s delivered %s#%d after %s#%d (gap or repeat)", at, d.Origin, d.Seq, d.Origin, prev[d.Origin])
 	}
+	id := fmt.Sprintf("%s#%d", d.Origin, d.Seq)
 	for o, s := range d.Deps {
 		if s > prev[o] {
 			c.t.Fatalf("%s delivered %s#%d before its dependency %s#%d", at, d.Origin, d.Seq, o, s)
 		}
 	}
+	for o, s := range c.past[id] {
+		if s > prev[o] {
+			c.t.Fatalf("%s delivered %s before %s#%d, which its sender had delivered", at, id, o, s)
+		}
+	}
 	prev[d.Origin] = d.Seq
-	id := fmt.Sprintf("%s#%d", d.Origin, d.Seq)
 	if c.got[at][id] {
 		c.t.Fatalf("%s delivered %s twice", at, id)
 	}
@@ -103,10 +123,17 @@ func (c *cluster) flush(name string) {
 }
 
 func (c *cluster) broadcast(name string) {
+	past := VC{}
+	for o, s := range c.seen[name] {
+		if o != name {
+			past[o] = s
+		}
+	}
 	d, err := c.nodes[name].Broadcast([]byte(fmt.Sprintf("%s says %d", name, c.seq)))
 	if err != nil {
 		c.t.Fatal(err)
 	}
+	c.past[fmt.Sprintf("%s#%d", d.Origin, d.Seq)] = past
 	c.record(name, d)
 	c.flush(name)
 }
@@ -230,6 +257,9 @@ func TestFastForward(t *testing.T) {
 func FuzzHandle(f *testing.F) {
 	f.Add(encodeData(Delivery{Origin: "x", Seq: 1, Deps: VC{"y": 2}, Payload: []byte("p")}))
 	f.Add(encodeDigest("x", VC{"x": 3}))
+	s := signer("x", 1)
+	f.Add(s.seal(encodeData(Delivery{Origin: s.cfg.Self, Seq: 1, Deps: VC{"y": 2}, Payload: []byte("p")})))
+	f.Add(s.seal(encodeDigest(s.cfg.Self, VC{s.cfg.Self: 3})))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		n := New(Config{Self: "me"})
 		n.SetPeers([]string{"x", "y"})
@@ -246,7 +276,7 @@ func FuzzHandle(f *testing.F) {
 func TestHostileTrafficBounded(t *testing.T) {
 	n := New(Config{Self: "me"})
 	n.SetPeers([]string{"me", "peer"})
-	for i := 0; i < 10000; i++ {
+	for i := 0; i < maxOrigins+1000; i++ {
 		n.Handle("peer", encodeData(Delivery{Origin: fmt.Sprintf("ghost%d", i), Seq: 1, Payload: []byte("x")}))
 	}
 	if got := len(n.Delivered()); got > maxOrigins {
@@ -270,5 +300,204 @@ func TestHostileTrafficBounded(t *testing.T) {
 	}
 	if err := m.Handle("peer", encodeData(Delivery{Origin: "peer", Seq: 1, Deps: deps})); err == nil {
 		t.Fatal("a message naming 1000 dependencies was accepted")
+	}
+}
+
+// ---- many origins: every member restart adds one ----
+
+// incarnations fast-forwards nodes past k departed origins, as a cluster
+// that has seen k member restarts would be.
+func incarnations(k int, nodes ...*Node) {
+	vc := VC{}
+	for i := 0; i < k; i++ {
+		vc[fmt.Sprintf("10.0.0.%d:7000#%08x", i%250, i*2654435761)] = uint64(1 + i%40)
+	}
+	for _, n := range nodes {
+		n.FastForward(vc)
+		n.AssumeStable(vc) // what the snapshot's source reported
+		n.Deliveries()
+	}
+}
+
+// Without the snapshot source's stability view a freshly bootstrapped
+// replica would name every dependency it skipped; with it, none.
+func TestAssumeStableKeepsFirstMessagesSmall(t *testing.T) {
+	vc := VC{}
+	for i := 0; i < 300; i++ {
+		vc[fmt.Sprintf("old-%03d#cafe%04x", i, i)] = 7
+	}
+	cold := New(Config{Self: "new#1"})
+	cold.SetPeers([]string{"peer#1"})
+	cold.FastForward(vc)
+	if _, err := cold.Broadcast([]byte("x")); err != ErrTooLarge {
+		t.Fatalf("expected the unbounded dependency list to be refused, got %v", err)
+	}
+	warm := New(Config{Self: "new#1"})
+	warm.SetPeers([]string{"peer#1"})
+	warm.FastForward(vc)
+	src := New(Config{Self: "peer#1"}) // the snapshot's source, alone: all stable
+	src.FastForward(vc)
+	warm.AssumeStable(src.Stable())
+	d, err := warm.Broadcast([]byte("x"))
+	if err != nil || len(d.Deps) != 0 {
+		t.Fatalf("first message after bootstrap: %d deps, %v", len(d.Deps), err)
+	}
+	// The floor is never above what the node itself has delivered.
+	warm.AssumeStable(VC{"old-000#cafe0000": 99, "never-seen": 5})
+	if st := warm.Stable(); st["old-000#cafe0000"] != 7 || st["never-seen"] != 0 {
+		t.Fatalf("floor exceeded delivery: %v", st)
+	}
+}
+
+// However many origins a node has seen, every datagram it sends fits the
+// transport, and the digests cover every origin within a rotation.
+func TestDatagramsStayBoundedAsOriginsAccumulate(t *testing.T) {
+	a := New(Config{Self: "a#1"})
+	b := New(Config{Self: "b#1"})
+	a.SetPeers([]string{"b#1"})
+	b.SetPeers([]string{"a#1"})
+	incarnations(600, a, b)
+
+	// Both have everything: digests settle that, and messages then name
+	// almost nothing.
+	covered := map[string]bool{}
+	for i := 0; i < 40; i++ {
+		a.Tick()
+		for _, o := range a.Outbox() {
+			if len(o.Payload) > a.cfg.MaxDatagram {
+				t.Fatalf("digest of %d bytes", len(o.Payload))
+			}
+			_, vc, err := decodeDigest(o.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k := range vc {
+				covered[k] = true
+			}
+			b.Handle("a#1", o.Payload)
+		}
+		for _, o := range b.Outbox() {
+			a.Handle("b#1", o.Payload)
+		}
+		b.Tick()
+		for _, o := range b.Outbox() {
+			a.Handle("b#1", o.Payload)
+		}
+		a.Outbox()
+	}
+	if len(covered) != 600 {
+		t.Fatalf("40 digests covered %d of 600 origins", len(covered))
+	}
+	d, err := a.Broadcast(make([]byte, a.cfg.MaxPayload))
+	if err != nil {
+		t.Fatalf("a full-size message no longer fits: %v", err)
+	}
+	if len(d.Deps) != 0 {
+		t.Fatalf("a message names %d dependencies every member already has", len(d.Deps))
+	}
+	for _, o := range a.Outbox() {
+		if len(o.Payload) > a.cfg.MaxDatagram {
+			t.Fatalf("data datagram of %d bytes", len(o.Payload))
+		}
+	}
+}
+
+// A gap in an origin that rotation reaches only later is still repaired --
+// and an origin a node waits on goes first.
+func TestRotationRepairsEveryOrigin(t *testing.T) {
+	a := New(Config{Self: "a#1"})
+	b := New(Config{Self: "b#1"})
+	z := New(Config{Self: "zz#1"})
+	a.SetPeers([]string{"b#1", "zz#1"})
+	b.SetPeers([]string{"a#1", "zz#1"})
+	z.SetPeers([]string{"a#1", "b#1"})
+	incarnations(400, a, b, z)
+	var toA, toB [][]byte
+	for i := 0; i < 5; i++ {
+		z.Broadcast([]byte{byte(i)})
+		for _, o := range z.Outbox() {
+			if o.To == "a#1" {
+				toA = append(toA, o.Payload)
+			} else {
+				toB = append(toB, o.Payload)
+			}
+		}
+	}
+	for _, p := range toA {
+		a.Handle("zz#1", p) // a has them all
+	}
+	b.Handle("zz#1", toB[4]) // b only the last: it waits on zz
+	a.Deliveries()
+	b.Deliveries()
+	if vc := b.digest(); vc["zz#1"] != 0 {
+		t.Fatal("b's digest leaves out the origin it is waiting on")
+	} else if _, ok := vc["zz#1"]; !ok {
+		t.Fatal("b's digest leaves out the origin it is waiting on")
+	}
+	for i := 0; i < 60 && b.Delivered()["zz#1"] < 5; i++ {
+		b.Tick()
+		for _, o := range b.Outbox() {
+			if o.To == "a#1" {
+				a.Handle("b#1", o.Payload)
+			}
+		}
+		for _, o := range a.Outbox() {
+			if o.To == "b#1" {
+				b.Handle("a#1", o.Payload)
+			}
+		}
+		for _, o := range b.Outbox() {
+			if o.To == "a#1" {
+				a.Handle("b#1", o.Payload)
+			}
+		}
+		for _, o := range a.Outbox() {
+			if o.To == "b#1" {
+				b.Handle("a#1", o.Payload)
+			}
+		}
+	}
+	if got := b.Delivered()["zz#1"]; got != 5 {
+		t.Fatalf("b has %d of zz's 5 messages", got)
+	}
+}
+
+// A member that restarts under a new name is a new origin: its messages are
+// delivered, while the same name would have them all discarded as old.
+func TestRestartNeedsANewName(t *testing.T) {
+	run := func(reborn string) uint64 {
+		a := New(Config{Self: "a"})
+		b := New(Config{Self: "b#1"})
+		a.SetPeers([]string{"b#1"})
+		b.SetPeers([]string{"a"})
+		for i := 0; i < 3; i++ {
+			b.Broadcast([]byte("before"))
+		}
+		for _, o := range b.Outbox() {
+			a.Handle("b#1", o.Payload)
+		}
+		a.Deliveries()
+		// b loses its state and comes back; it bootstraps from a's snapshot.
+		b2 := New(Config{Self: reborn})
+		a.SetPeers([]string{reborn})
+		b2.SetPeers([]string{"a"})
+		b2.FastForward(a.Delivered())
+		b2.Broadcast([]byte("after"))
+		for _, o := range b2.Outbox() {
+			a.Handle(reborn, o.Payload)
+		}
+		var got uint64
+		for _, d := range a.Deliveries() {
+			if string(d.Payload) == "after" {
+				got++
+			}
+		}
+		return got
+	}
+	if got := run("b#1"); got != 0 {
+		t.Fatalf("the hazard this guards against is gone? delivered %d", got)
+	}
+	if got := run("b#2"); got != 1 {
+		t.Fatalf("a restarted member's message under a new name: delivered %d, want 1", got)
 	}
 }

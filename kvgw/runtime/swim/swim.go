@@ -776,15 +776,30 @@ func (n *Node) apply(u update, from string, now time.Time) {
 	}
 }
 
-// applySelf refutes rumours of our own suspicion or death by out-bidding them.
+// applySelf refutes rumours about this node that the cluster would otherwise
+// believe over it, by out-bidding their incarnation: suspicion or death, but
+// also a departure or an older life's details. A restarted process begins at
+// incarnation 0 while peers still hold its previous life at a higher one --
+// "left" if that life said goodbye, or alive with the old address and
+// metadata if it crashed and was back before anyone noticed. Unrefuted,
+// either rumour wins forever: the newcomer could never rejoin, or would
+// rejoin wearing its predecessor's metadata.
 func (n *Node) applySelf(u update, now time.Time) {
-	if n.leaving || n.cfg.DisableRefutation {
+	if n.leaving || n.cfg.DisableRefutation || u.incarnation < n.self.Incarnation {
 		return
 	}
-	if (u.state == StateSuspect || u.state == StateDead) && u.incarnation >= n.self.Incarnation {
-		n.self.Incarnation = u.incarnation + 1
-		n.enqueue(n.updateOf(n.self))
+	switch u.state {
+	case StateSuspect, StateDead:
 		// Being suspected is evidence our own health is poor.
 		n.awareness = min(n.awareness+1, n.cfg.AwarenessMax-1)
+	case StateLeft:
+	case StateAlive:
+		if u.incarnation == n.self.Incarnation && u.addr == n.self.Addr && maps.Equal(u.meta, n.self.Meta) {
+			return // our own news coming back
+		}
+	default:
+		return
 	}
+	n.self.Incarnation = u.incarnation + 1
+	n.enqueue(n.updateOf(n.self))
 }

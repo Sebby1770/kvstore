@@ -128,7 +128,8 @@ func newSwimDriver(n *Node) *swimDriver {
 }
 
 func (n *Node) swimMeta() map[string]string {
-	m := map[string]string{"http": n.cfg.HTTPAdvertise, "identity": Fingerprint(n.identity.Public().(ed25519PublicKey))}
+	m := map[string]string{"http": n.cfg.HTTPAdvertise, "identity": Fingerprint(n.identity.Public().(ed25519PublicKey)),
+		"replica": n.auto.replica}
 	if f := n.auto.fabricMeta(); f != "" {
 		m["fabric"] = f
 	}

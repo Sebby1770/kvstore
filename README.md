@@ -13,7 +13,8 @@ network functions as verified eBPF programs in the data path, offers one-sided
 memory verbs and a kernel-bypass shared-memory transport, replicates state
 without coordination, masks tail latency by speculation, splits streams across
 many paths, disciplines every clock to a grandmaster with provable error bounds,
-and carries application backpressure in the transport header.
+and carries application backpressure in the transport header. 2.3 makes that
+replicated state survive restarts and makes it impossible to forge.
 
 ```
                        HTTP: KV API · /mesh · /lease · /jobs · /actor · /registry
@@ -100,6 +101,22 @@ table in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#22--the-autonomous-fabric
 - **Application backpressure** (`ktp` frame `0x31`, `rpc`): worker pools
   advertise cumulative call credits in the transport header and callers block at
   the limit. Streaming calls get Reactive Streams demand.
+
+**New in 2.3 — durable, attributable replication** (details in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#23--durable-attributable-replication))
+
+- **Restarts lose nothing.** Every process is a new replica. Its state comes
+  back from peers and from its data directory, so a node, or the whole
+  cluster, can restart. In 2.2 a restarted node's new updates were silently
+  discarded, and a node that left could not rejoin membership.
+- **Unforgeable authors.** Each replica signs what it sends, with a
+  per-process Ed25519 key that its id commits to. Each update may only add
+  to its own author's state. A member cannot write in another's name, even
+  through a relay.
+- **Bounded datagrams.** Messages name only new dependencies, and digests
+  rotate, so every datagram fits however many replicas the cluster has seen.
+- **Control room.** `/mesh` shows every self-managing layer, with live
+  controls.
 
 The design contract is [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); every
 package's `doc.go` explains its protocol.
@@ -270,6 +287,33 @@ curl localhost:8090/mesh/spec               # hedges, wins, cancels, gossiped di
 gossip, enforced in the data path), `--circuit-breaker`, `--rpc-concurrency N`
 (default 512), `--fabric-region BYTES` (default 4 MiB, `-1` = off).
 
+### Durable, signed replicas (2.3)
+
+- **Every process is a new replica.** Its id is `address#<key digest>`, and
+  its state comes back from peers' snapshots and, with `--data`, from
+  `replica.json` in the data directory. A node can restart (or the whole
+  cluster can) and its updates keep replicating. Before 2.3, a restarted
+  node's new updates were discarded as old ones.
+- **Every replication message is signed.** The signing key is per process,
+  and the replica id names it. A member cannot write under another
+  replica's id. It cannot even credit another replica's counter in its own
+  updates: such an update is refused everywhere.
+- **The control room shows it all.** `/mesh` shows these layers with live
+  controls:
+  - failure forecasts;
+  - clock discipline;
+  - replicated objects (apply and remove, sync, signing, disk);
+  - backpressure;
+  - data-path programs;
+  - speculation;
+  - the memory fabric (get and put).
+
+```sh
+curl localhost:8090/replica                 # objects + replica id, sync, delivery counters, persistence
+```
+
+![The self-managing layers in the mesh control room](docs/mesh-self-managing.jpg)
+
 ## Testing the hard parts
 
 Every protocol core is a **sans-IO state machine** — no sockets, clocks or
@@ -308,6 +352,12 @@ clusters deterministically from a seed and replay failures exactly:
   - Remote FETCH_ADD is exact under 15% loss.
   - Random bytecode that passes the verifier always terminates, with no
     panic over millions of fuzz executions.
+- **2.3**:
+  - Restart tests (leave, crash, whole cluster, crash after a periodic save)
+    fail on the 2.2 code and pass now.
+  - Forged and foreign updates are refused end to end in a live mesh. Each
+    defence was mutation-checked: disable it, and the test fails.
+  - Every datagram stays bounded with 600 accumulated origins, signed or not.
   - Memif exchanges packets with a child process.
   - Maglev carries a real KTP handshake by direct server return.
   - A degrading leader hands over by itself (`TestForesightHandsLeadershipOver`).
@@ -659,10 +709,14 @@ prefix (`memcmp`; empty prefix = full scan). Inserts that would return
   millisecond of ε, not a PTP card's nanoseconds). Memif and `fabric.MapFile`
   shared memory are the exception: genuine kernel bypass between processes on
   one host. `docs/ARCHITECTURE.md` has the table.
-- **Replicated objects live in memory.** A restarted node rebuilds them from a
-  peer's snapshot. The whole cluster restarting loses them, and a node that
-  restarts alone must bootstrap before writing, or its new updates can collide
-  with its own old ones.
+- **Replicated-object state transfer trusts its source.** Messages are signed
+  and their updates checked for authorship, but a snapshot (from a peer, or
+  from disk) is taken as given. A member can also supersede values it never
+  saw, stamp a last-writer-wins register far in the future, or equivocate on
+  its own stream (two signed messages with one sequence number).
+  `docs/ARCHITECTURE.md` (2.3) lists what signing covers and what it does
+  not. Without `--data`, objects live in memory: a node rebuilds them from
+  peers, but a whole-cluster restart loses them.
 
 ## JS client
 

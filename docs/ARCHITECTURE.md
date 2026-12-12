@@ -687,10 +687,182 @@ response tag | op | status | flags | hops | request id | value (previous / end o
 | circuit breaker | endpoint hook | off (`--circuit-breaker`) |
 | fabric index | 4 MiB region, handle gossiped in SWIM meta (`fabric`) | on (`--fabric-region`) |
 | clock discipline | raw tag 0xA1, grandmaster = BMCA winner | on |
-| replicated objects | raw tag 0xC5, bootstrap from a peer's snapshot | on |
+| replicated objects | raw tag 0xC5, a signed replica per process; synced from every new replica; saved to `--data` | on |
 | failure forecasts | probe interval; placement + leader handover | on |
 | speculation | raw tag 0xD3 (digests, cancels); `/spec/kv` | on |
 | RPC backpressure | 512 slots / 4096 queue | on (`--rpc-concurrency`) |
 
 Raw-datagram tags below 0x20 belong to SWIM; the endpoint routes the rest
 to handlers by their first byte.
+
+# 2.3 — durable, attributable replication
+
+2.2's replicated objects were correct while every process lived forever. 2.3
+makes them survive restarts, makes their authors unforgeable, and puts every
+self-managing layer on the control room.
+
+## A replica per process
+
+A causal-broadcast origin numbers its messages 1, 2, 3, … and receivers drop
+anything at or below what they have delivered. A node that restarted under
+its old origin started again at 1, so peers discarded its new updates as
+history. The CRDTs failed the same way: a PN-counter keeps per-replica maxima,
+so a restarted replica's fresh total was absorbed by its old one, and its new
+set elements reused dots peers had already seen removed.
+(`TestReplicaRestartKeepsReplicating` reproduces all of this on the 2.2 code.)
+
+So every process is a new replica. `newReplica` generates an Ed25519 key, and
+the replica id is `address#` plus the first 128 bits of the key's SHA-256
+(`causal.OriginOf`), published in SWIM metadata as `replica`. What the
+process knew before comes back two ways:
+
+* **Peers' snapshots.** `syncReplicas` merges the snapshot of every live
+  replica not merged yet, at most three per round, each bounded by the probe
+  interval. A snapshot is the source's objects, its delivered vector (the
+  installer fast-forwards past history that may be garbage-collected
+  everywhere) and its stability vector (below).
+* **Its data directory.** See Persistence.
+
+Restarting under a new name exposed a SWIM bug. `applySelf` refuted only
+suspect and dead rumours with an incarnation above its own. A node that left
+gracefully (peers hold "left @ i") or crashed and came straight back (peers
+hold its previous life's address and metadata at the same incarnation)
+stayed invisible: routing by replica id found nothing. It now refutes
+suspect, dead, left, and any alive record that differs from itself, at
+incarnation ≥ its own, by moving past it.
+
+## Bounded datagrams however many origins
+
+Each restart adds an origin, and 2.2's datagrams carried whole vectors.
+After enough restarts, a message's dependency list or a digest no longer
+fitted 1200 bytes. 2.3 bounds both:
+
+* **Delta dependencies.** A message names only origins that advanced since
+  this origin's previous message (delivering seq − 1 first implies the rest)
+  and that are not yet stable, meaning known delivered by every member
+  (matrix clock).
+* **A stability floor.** A replica that has just installed a snapshot knows
+  nothing of its peers' progress. Its first message would name every origin
+  it fast-forwarded past. The snapshot therefore carries the source's
+  `Stable()` vector, and `AssumeStable` adopts it, capped at what the
+  installer has delivered. The floor only affects which dependencies are
+  named, never garbage collection.
+* **Rotating partial digests.** A digest speaks only for the origins it
+  lists. It lists the origins this node is waiting on first, then the next
+  ones in rotation, as many as fit. The reply is a targeted "behind" digest
+  for origins where the sender knows more.
+* **Bounded names, bounded waiting.** Origin names are at most 255 bytes on
+  the wire, so every entry fits a fresh digest and the rotation always moves
+  on. Waiting origins take at most half a digest, in a rotation of their
+  own. A member can park messages that never become deliverable (sequence 2
+  of a fresh origin with no 1), but they cannot crowd out the repair of
+  honest losses (`TestParkedMessagesDoNotStallRepair`).
+
+Every datagram, signed or not, fits `MaxDatagram`. Tests run with 600
+origins and check that digests cover all of them within a rotation, and that
+a full-size message names nothing every member already has.
+
+## Persistence
+
+With `--data`, `replica.json` holds a snapshot: objects, delivered vector,
+stability vector and the replica id that wrote it. It is written atomically
+(temp file, fsync, rename, directory fsync), at most once a second while the
+replica changes, and once more on `Close`. Concurrent saves are serialised,
+so an older snapshot can never rename over a newer one. A process restores it
+on start as if it were a peer's snapshot. The old replica id only goes into
+the persist status: the name is never reused. A file that will not parse is
+renamed `replica.json.unreadable` and the node starts empty. Together with
+`syncReplicas`, a full-cluster restart loses nothing that was saved: each
+node restores its own disk, then merges everyone else's.
+
+## Origin signatures and authorship
+
+Raw datagrams are authenticated by the cluster key, so before 2.3 any member
+could put any origin on a message. A forged `n1 #42` would be delivered as
+n1's, and n1's genuine #42 then discarded everywhere as a duplicate.
+
+* **Sealing (`causal.Config.Key`).** Every datagram a node sends ends with its
+  public key and an Ed25519ctx signature (context `kvgw causal v1`) over
+  everything before it. This applies to DATA (types 3 for signed, 1 for
+  unsigned) and to digests (types 4 and 2): a digest moves the sender's row of
+  the matrix clock, and that row decides garbage collection.
+* **Self-certifying names.** A name of the form `prefix#<32 lowercase hex>`
+  commits to a key. A message under it is accepted only if its key hashes to
+  the name and the signature verifies. Otherwise it is refused (`ErrForged`,
+  `Stats.Forged`), however it arrived. Buffered and logged messages keep the
+  datagram they came in, so anti-entropy relays forward the original seal.
+  Duplicates are discarded before verification, which keeps the cost on
+  genuinely new messages.
+* **Legacy names** (no key digest: 2.2 members used their address) are
+  accepted unsigned and counted (`Stats.Unsigned`), unless `RequireSigned`.
+  They cannot impersonate a 2.3 replica, whose names all certify a key.
+* **Authorship (`crdt.Delta.Authored`).** The signature vouches for the
+  sender, not the content. A member could still sign, under its own name, a
+  delta raising another replica's counter total. A delivered update may add
+  only its origin's contributions: counter entries, a register write, MV
+  values, set dots. What it supersedes or removes, the dots in its context,
+  may be anyone's, because that is what writes and removes do. The check is a
+  pure function of the delta and the origin, so every replica refuses the
+  same updates and they stay in step. Refusals are counted (`foreign`) and
+  logged as `replica.foreign`.
+* **Bounded event numbers.** Event numbers in any delta are capped at 2^62.
+  A context claiming MaxUint64 of some replica would otherwise wrap that
+  replica's next event to 0, which counts as already seen, so its later
+  writes would vanish everywhere, its own copy included. Counter sums are
+  computed exactly and clamped to int64, and a local add that would leave
+  the range is refused.
+
+What signing does not cover, honestly:
+
+* **State transfer trusts its source.** A snapshot (from a peer over its KTP
+  session, or from disk) is a merged state of many replicas. It cannot be
+  checked per author, and its delivered vector is taken as given. A member
+  serving a snapshot that names a replica's future sequence numbers makes the
+  installer discard that replica's genuine messages as duplicates.
+* **A replica can equivocate on its own stream.** It can sign two different
+  messages with one sequence number and send one to each half of the
+  cluster. Each member delivers the first it sees, and anti-entropy compares
+  only sequence numbers, so the halves keep different versions. Both are
+  signed, so the act is attributable, but nothing detects it today: that
+  would take digests of message contents.
+* **A member can over-claim in what it supersedes.** A context naming dots it
+  never saw would hide those values. It can also stamp an LWW write far in
+  the future. Neither can be judged the same way by every replica without
+  history the replicas no longer keep.
+* **The replication key is not bound to the node's long-term identity.** It
+  proves continuity of one replica's stream, not which machine runs it.
+  Membership maps replicas to nodes.
+
+## The control room
+
+`/mesh` gains a section for the self-managing layers, each a panel polling
+its endpoint every 2.4 s, with at most one request in flight per panel:
+
+* failure forecasts per peer (state, risk, trend, RTT inflation, reasons);
+* clock discipline (grandmaster, offset, ε);
+* replicated objects, with apply and remove controls, the replica id, sync
+  state, signing, refusals and disk state;
+* RPC backpressure;
+* data-path programs and their verdicts;
+* speculation;
+* the fabric index, with get and put against any member.
+
+Every value goes through `esc()`, and the page loads nothing external
+(`TestMeshboardAutonomyPanels`).
+
+## Tests added
+
+| package | test | what it proves |
+|---|---|---|
+| node | `TestReplicaRestartKeepsReplicating` | leave and crash restarts keep replicating (fails on 2.2) |
+| node | `TestReplicasSurviveFullClusterRestart` | every node down at once; objects come back from disk |
+| node | `TestReplicaSurvivesCrashFromPeriodicSave` | a crash (no clean close) keeps what the periodic save wrote |
+| node | `TestUnreadableReplicaFileIsSetAside` | a corrupt file is moved aside, not trusted |
+| node | `TestReplicationRefusesForgeries` | a forged datagram under a peer's id and a signed foreign credit are refused end to end; the genuine message still lands |
+| swim | `TestLeftNodeRejoins`, `TestQuickRestartReplacesMetadata` | the refutation fixes (fail on 2.2) |
+| causal | `TestAssumeStableKeepsFirstMessagesSmall`, `TestDatagramsStayBoundedAsOriginsAccumulate`, `TestRotationRepairsEveryOrigin`, `TestSignedDatagramsStayBounded` | bounded datagrams with hundreds of origins |
+| causal | `TestForgeriesRefused`, `TestRelayedMessagesKeepTheirSignature`, `TestSignedDeliveryUnderChaos`, `TestRequireSigned` | signatures: forgeries refused, relays verified, nothing honest refused |
+| crdt | `TestAuthored` | authorship of every kind of delta |
+
+Both defences were mutation-checked: disabling the signature check, or the
+authorship check, makes `TestReplicationRefusesForgeries` fail.

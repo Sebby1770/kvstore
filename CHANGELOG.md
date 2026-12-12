@@ -3,6 +3,97 @@
 All notable changes to KVStore are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.3.0] — 2026-12-07
+
+Replicated objects become durable, attributable and observable: they survive
+restarts (one node or the whole cluster), no member can write in another's
+name, and the mesh control room shows every self-managing layer.
+
+### Fixed
+
+- **A restarted node's replicated updates were lost.** It replicated under
+  its old name, numbered its messages from 1 again, and peers discarded them
+  as ones they already had; its counter contributions restarted from zero
+  under the old maximum, and its set elements reused event ids peers had seen
+  removed. Every process is now a new replica, and what it knew comes back
+  from peers' snapshots and its data directory.
+- **A node that left, or crashed and came straight back, could not rejoin
+  SWIM.** It refuted only suspect and dead rumours above its incarnation, not
+  "left" or a stale alive record (its previous life's address or metadata) at
+  its own. It now refutes all of them.
+- **Replication datagrams grew with every origin ever seen** (each member
+  restart adds one), until they no longer fit a datagram. A message now names
+  only the dependencies that advanced since its origin's previous message and
+  are not yet everywhere. A freshly bootstrapped replica learns that floor
+  from its snapshot. Digests carry as many origins as fit, waiting-on origins
+  first, and rotate through the rest. Every datagram stays within 1200 bytes.
+- **A local update took effect before replication accepted it.** One the
+  delivery layer refused (too large) lived on that replica alone.
+  `Store.Prepare` computes the delta, and it is merged only after a
+  successful broadcast.
+- Counter totals could wrap around int64. They are refused instead
+  (`crdt.ErrOverflow`, HTTP 409).
+- Load gossip broke timestamp ties by Go map order, so which digests a round
+  forwarded was not reproducible from the seed, and the convergence test
+  failed about 1 run in 400. Ties are now broken by the gossip's seeded rng.
+
+### Added
+
+- **Persistence.** With `--data`, replicated objects are saved to
+  `replica.json`: written atomically, at most once a second while they
+  change, and on shutdown. They are restored on start, so a whole cluster
+  can restart and keep them. An unreadable file is set aside as
+  `replica.json.unreadable`, not loaded. `/replica` reports the save state.
+- **Sync from every new replica.** A node merges the snapshot of each live
+  replica it has not merged yet (at most three per round). After a
+  full-cluster restart, every node's disk contributes.
+- **Origin-signed replication.** Each process signs everything it replicates
+  with a fresh Ed25519 key. Its replica id names that key:
+  `address#first 128 bits of SHA-256(public key)` (`causal.OriginOf`).
+  Peers accept a message under that name only with its signature, including
+  messages relayed by anti-entropy (the seal travels with them). Without
+  this, a forged next sequence number would have made peers discard the
+  genuine message. Digests are signed too, because they steer garbage
+  collection. The CRDT layer also checks authorship
+  (`crdt.Delta.Authored`): a delivered update may add only its origin's own
+  counter totals, register writes, values and elements. Forged messages and
+  foreign updates are refused and counted. Members from before 2.3 (names
+  without a key digest) are still accepted, counted as unsigned, unless
+  `causal.Config.RequireSigned` is set.
+- **Control room panels** at `/mesh` for the 2.2 layers:
+  - failure forecasts;
+  - clock discipline;
+  - replicated objects, with apply and remove controls, signing, refusals
+    and disk state;
+  - RPC backpressure;
+  - data-path programs;
+  - speculation;
+  - the memory fabric, with get and put.
+- `/replica` reports the replica id, synced peers, delivery counters
+  (including `forged` and `unsigned`) and `foreign` refusals.
+
+### Changed
+
+- Replica ids are `address#<32 hex digits>`, published in SWIM metadata as
+  `replica`. Datagrams are routed to replicas that membership vouches for.
+- `causal.Config.MaxPayload` defaults to 900 bytes (from 1000), to leave
+  room for the signature.
+- Snapshots carry the source's stability vector (`stable`).
+- `identity.key` is written atomically.
+- Hostile-input bounds:
+  - Origin names are at most 255 bytes on the wire.
+  - Waiting origins take at most half of a digest.
+  - CRDT event numbers are capped at 2^62.
+  - Counter sums saturate at the int64 limits instead of wrapping.
+
+### Known limits
+
+- A replica can equivocate on its own stream: two signed messages with one
+  sequence number, each sent to part of the cluster. Signing makes this
+  attributable, but nothing detects it.
+- Snapshots are trusted, not verified per author.
+- `docs/ARCHITECTURE.md` (2.3) lists what signing does and does not cover.
+
 ## [2.2.0] — 2026-11-09
 
 The autonomous fabric: the mesh predicts failure and acts on it, runs network
