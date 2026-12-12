@@ -33,6 +33,9 @@ name, and the mesh control room shows every self-managing layer.
   successful broadcast.
 - Counter totals could wrap around int64. They are refused instead
   (`crdt.ErrOverflow`, HTTP 409).
+- Load gossip broke timestamp ties by Go map order, so which digests a round
+  forwarded was not reproducible from the seed, and the convergence test
+  failed about 1 run in 400. Ties are now broken by the gossip's seeded rng.
 
 ### Added
 
